@@ -1,5 +1,7 @@
 import asyncio
+import json
 import os
+from unittest.mock import AsyncMock
 
 from debugger_mcp.mcp_server import MinimalMCPServer
 from debugger_mcp.rpc import DaemonClient
@@ -14,6 +16,43 @@ def test_file_root_uri_to_workspace_path(tmp_path):
 
 def test_non_file_root_uri_is_ignored():
     assert workspace_from_mcp_root_uri("https://example.com/project") is None
+
+
+def test_status_and_hidden_alias_only_include_root_diagnostics_when_full(monkeypatch, tmp_path):
+    monkeypatch.delenv(WORKSPACE_ENV_KEY, raising=False)
+    client = DaemonClient(spawn_if_missing=False)
+    client.apply_mcp_roots([str(tmp_path / "a"), str(tmp_path / "b")])
+    server = MinimalMCPServer(client)
+    server._write = AsyncMock()
+    client.call = AsyncMock()
+
+    async def call(name, arguments):
+        await server._handle_message({
+            "id": 1, "method": "tools/call", "params": {"name": name, "arguments": arguments},
+        })
+        return server._write.await_args.args[0]["result"]
+
+    async def scenario():
+        for name in ("get_debug_status", "attach_debugpy"):
+            client.call.return_value = {"status": "idle"}
+            compact = await call(name, {})
+            client.call.assert_awaited_with("get_debug_status", {})
+            assert json.loads(compact["content"][0]["text"]) == {"status": "idle"}
+            client.call.return_value = {"sessions": []}
+            full = await call(name, {"full": True})
+            client.call.assert_awaited_with("get_debug_status", {"full": True})
+            assert json.loads(full["content"][0]["text"]) == {
+                "sessions": [], "client_workspace_source": "mcp_roots_ambiguous",
+                "mcp_root_count": 2, "mcp_roots": client.mcp_roots, "mcp_roots_error": None,
+            }
+
+        client.call.reset_mock()
+        for args in ({"launch_name": "demo"}, {"launch_name": "demo", "session_id": 1}):
+            result = await call("start_debugging", args)
+            assert result["isError"] and "ambiguous" in result["content"][0]["text"]
+        client.call.assert_not_awaited()
+
+    asyncio.run(scenario())
 
 
 def test_cursor_style_roots_list_replaces_cwd_workspace(monkeypatch, tmp_path):

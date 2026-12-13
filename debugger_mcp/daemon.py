@@ -11,8 +11,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Optional
 
-from . import __version__, config
+from . import __version__, breakpoints, config
 from .dap import DAPError, DAPProxy
+from .interactive import InteractiveDebugger
 from .tools import DebuggerTools
 from .workspace import CLIENT_ID_PARAM, CLIENT_WORKSPACE_PARAM, normalize_workspace_root
 
@@ -54,6 +55,7 @@ class SharedDebuggerDaemon:
         self.control_port = control_port
         self.proxy = DAPProxy(dap_host, dap_port, debugpy_python)
         self.tools = DebuggerTools(self.proxy)
+        self.interactive = InteractiveDebugger(self.tools)
         self._server: Optional[asyncio.AbstractServer] = None
         self._stop_event = asyncio.Event()
         self._execution_lock = asyncio.Lock()
@@ -62,6 +64,15 @@ class SharedDebuggerDaemon:
         self._client_context_limit = 512
         self._handlers: dict[str, Callable[[JsonObject], Awaitable[Any]]] = {
             "attach_debugpy": lambda args: self.tools.attach_debugpy(**args),
+            "get_debug_status": lambda args: self.interactive.get_debug_status(**args),
+            "start_debugging": lambda args: self.interactive.start_debugging(**args),
+            "stop_debugging": lambda args: self.interactive.stop_debugging(**args),
+            "get_debug_output": lambda args: self.interactive.get_debug_output(**args),
+            "wait_for_stop": lambda args: self.interactive.wait_for_stop(**args),
+            "continue_execution": lambda args: self.interactive.continue_execution(**args),
+            "get_breakpoints": lambda args: breakpoints.get_breakpoints(self.tools._session(), **args),
+            "add_breakpoints": lambda args: breakpoints.add_breakpoints(self.tools._session(), **args),
+            "remove_breakpoints": lambda args: breakpoints.remove_breakpoints(self.tools._session(), **args),
             "get_threads": lambda args: self.tools.get_threads(**args),
             "get_stack": lambda args: self.tools.get_stack(**args),
             "get_locals": lambda args: self.tools.get_locals(**args),
@@ -107,6 +118,7 @@ class SharedDebuggerDaemon:
             self._server.close()
             await self._server.wait_closed()
             self._server = None
+        await self.interactive.close()
         await self.proxy.stop()
 
     async def _handle_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
@@ -167,7 +179,7 @@ class SharedDebuggerDaemon:
                 "dap_port": self.proxy.port,
                 "control_host": self.control_host,
                 "control_port": self.control_port,
-                "vscode_connected": bool(sessions),
+                "vscode_connected": any(not item.headless for item in sessions),
                 "session_count": len(sessions),
                 "client_workspace": client_workspace,
                 "workspace_connected": bool(workspace_sessions),
@@ -216,7 +228,8 @@ class SharedDebuggerDaemon:
                     previous_entry.snapshot, before, client_workspace
                 )
 
-        if method in {"step_over", "step_into", "step_out", "run_to_line"}:
+        execution_method = method in {"step_over", "step_into", "step_out", "run_to_line", "continue_execution"}
+        if execution_method:
             # Execution-control tools are serialized globally, but each MCP frontend
             # has an independent last-seen context. If the user moved execution before
             # this Agent's step, surface that unseen change once; then mark the step's
@@ -227,7 +240,6 @@ class SharedDebuggerDaemon:
             result = await handler(params)
 
         after = await self._snapshot_for_request(client_workspace, params)
-        execution_method = method in {"step_over", "step_into", "step_out", "run_to_line"}
         # A manual VS Code action can finish between the pre-call snapshot and
         # the actual tool operation. For read-only tools, detect that change from
         # the post-call snapshot as well. For execution-control tools, only a

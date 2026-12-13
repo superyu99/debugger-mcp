@@ -6,7 +6,7 @@
 
 ## 设计哲学
 
-设计目标是“人机共驾”：用户在 VSCode/Cursor 中启动调试、设置初始断点并观察执行位置；Agent 读取真实调用栈和变量，并直接在暂停现场执行 Python、做运行时实验/可视化/验证，在获得相应权限后控制单步或运行到目标行。
+设计目标是“人机共驾”：用户在 VSCode/Cursor 中启动调试、设置初始断点并观察执行位置；Agent 读取真实调用栈和变量，并直接在暂停现场执行 Python、做运行时实验/可视化/验证，在获得相应权限后控制单步或运行到目标行。支持无头交互调试，Agent 可以复用 `launch.json` 自主启动调试、设置断点、检查运行时状态并结束调试，无需用户全程参与。
 
 ## 架构
 
@@ -197,10 +197,10 @@ parent/root session marker
 多个 worker 同时存在时调用：
 
 ```text
-attach_debugpy
+get_debug_status(full=true)
 ```
 
-`attach_debugpy` 可根据 `session_id / process_id / subprocess_id / process_name / debug_state` 诊断多个 worker。`evaluate` 本身不暴露 `session_id`，始终作用于当前 workspace 最新 genuinely stopped 的 session；若必须检查指定 worker，可先让该 worker 成为当前停点，或使用仍支持显式 session 选择的诊断/读取工具。
+通过 `session_id`、`process_id`、`subprocess_id`、`process_name` 和 `debug_state` 可以区分各个 worker。`evaluate` 不接受 `session_id`，它会在当前工作区最近暂停的会话中执行。要检查某个 worker，可以让程序下一次停在这个 worker 上，或使用支持指定 `session_id` 的工具查看它的调用栈和变量。
 
 确认当前被自动选中 worker 的 rank：
 
@@ -238,6 +238,8 @@ cp claude-skill/debugger-mcp/SKILL.md ~/.claude/skills/debugger-mcp/SKILL.md
 
 ## 使用方法
 
+### 在 IDE 中协作
+
 完成上述安装及 MCP、VSCode 配置后：
 
 1. 在 VSCode/Cursor 的 **Run and Debug** 面板中选择要使用的 debug 配置。
@@ -245,7 +247,19 @@ cp claude-skill/debugger-mcp/SKILL.md ~/.claude/skills/debugger-mcp/SKILL.md
 3. 在聊天框中告诉 Agent 程序已经暂停，并直接讨论当前 runtime。例如，可以要求 Agent 查看局部变量、调用栈和对象结构，执行临时计算，验证假设，或把运行时数据可视化并保存为文件。
 4. 需要移动执行位置时，可以要求 Agent 使用 `step_over`、`step_into`、`step_out` 或 `run_to_line` 控制执行流。跨文件运行到指定行需要用户明确授权。
 
-用户始终决定启动哪个调试任务、在哪里设置初始断点，以及是否允许 Agent 控制执行流；Agent 基于真实暂停现场读取和操作 runtime。
+在 IDE 中，你决定启动哪个调试任务、在哪里设置初始断点，以及何时让 Agent 接手控制执行流。
+
+### 无头交互调试
+
+你只需要说清楚想查什么。比如，用 `examples/` 作为工作区，在聊天框里问：
+
+> `demo.py` 里的 `transform` 对第一个元素和后面的元素处理得一样吗？用实际输入和输出验证一下。
+
+Agent 可以自行选用 `.vscode/launch.json` 中的 `Python: Demo through Debugger MCP`，在 `helper` 里设断点，检查传入的值和返回值，再与后续元素的计算结果对比。
+
+长时间无人值守的任务也一样。比如重构数据处理流程时，Agent 可以按需启动调试，用同一份输入对比修改前后的结果，验证完就结束调试。你不用守在 IDE 前按 F5，回来后可以在对话里查看调查过程。
+
+如果你已经在 IDE 中启动了调试，Agent 可以直接利用现有现场。`stop_debugging()` 只能结束 Agent 启动的无头调试，不会关闭你的 IDE 会话。
 
 ## 延伸阅读
 
@@ -292,16 +306,12 @@ Claude Code：
 预期：
 
 ```text
-debugger · connected · 10 tools
+debugger · connected · 18 tools
 ```
 
-命中断点后调用：
+随时调用 `get_debug_status()` 都能看到当前工作区的状态：空闲（`idle`）、运行中（`running`）或已暂停（`stopped`）。如果程序已经暂停，也可以直接查看调用栈和变量。
 
-```text
-attach_debugpy
-```
-
-应看到：
+例如，命中断点后调用 `get_debug_status(full=true)`，应看到：
 
 ```text
 client_workspace

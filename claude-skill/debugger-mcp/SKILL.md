@@ -1,11 +1,11 @@
 ---
 name: debugger-mcp
-description: Actively use live VSCode/Cursor debugpy runtime evidence when it can answer Python debugging questions more reliably than static inference. Inspect workspace-scoped stacks and variables, use evaluate as a live Python runtime console including its frame_eval helper for combining real objects from multiple currently active stack frames, inspect nested caller-frame objects, and control short interactive debugging with permission. When the user explicitly asks for a god_runner recipe, write it and provide run guidance, but never execute a long-running train or inference job.
+description: Actively use live VSCode/Cursor debugpy runtime evidence when it can answer Python debugging questions more reliably than static inference. When uncertain, use the debugger to gather solid evidence before drawing conclusions. Reuse an existing IDE session or autonomously start and control headless debugging as needed, including during unattended tasks. Inspect workspace-scoped stacks and variables, use evaluate as a live Python runtime console including its frame_eval helper for combining real objects from multiple currently active stack frames, inspect nested caller-frame objects, and control execution in the user's IDE with permission. When the user explicitly asks for a god_runner recipe, write it and provide run guidance.
 ---
 
 # Debugger MCP: live runtime evidence and execution
 
-Use this skill when Python is launched from VSCode or Cursor with:
+You can work with a Python session the user started in VSCode or Cursor, or start a headless session yourself. In either case, the same tools inspect the paused process. For IDE debugging, include these settings in `launch.json`:
 
 ```json
 "debugServer": 4711,
@@ -18,6 +18,8 @@ Use this skill when Python is launched from VSCode or Cursor with:
 
 Debugger MCP exposes what the program is actually doing, not merely what the source code suggests it should do.
 
+When the source suggests more than one explanation, check which one fits the running program. For example, show which branch ran and the values that led there. If you couldn't verify a hypothesis, say so.
+
 Actively consider debugger tools when runtime evidence can materially improve correctness, including questions about:
 
 - actual execution paths and branch decisions;
@@ -28,21 +30,46 @@ Actively consider debugger tools when runtime evidence can materially improve co
 - verification of a suspected cause or a code change;
 - runtime experiments, temporary computations, artifact generation, and visualization.
 
-Do not wait for the user to recite a special trigger phrase. When the task depends on runtime facts and a paused debugger session is available, use the debugger proactively.
+Use the debugger proactively when the task depends on runtime facts, even if the user never mentions debugging. For example, when refactoring a data pipeline, compare actual outputs for the same input before and after the change.
 
 Do not use debugger tools merely because they are available. Static tools are usually cheaper and sufficient for locating definitions, browsing file structure, reading general implementation logic, or explaining an algorithm independent of runtime state.
 
 Choose the information source that can most directly and reliably answer the current question.
 
+During debugging, proactively share concise progress updates in the conversation, including the purpose of tool calls, meaningful outputs, observations, discoveries, and clues that guide further investigation. Keep the user informed without interrupting the investigation or waiting for a response. Use your judgment about what is worth sharing — make each update informative rather than narrating every action.
+
+## When to launch
+
+If a session is active, reuse it when relevant. You can inspect a paused model without loading it again. Get permission before changing the user's IDE breakpoints or continuing their program. Never stop an IDE session yourself.
+
+If the workspace is idle and live evidence would help, choose or adapt a `.vscode/launch.json` configuration and start debugging on your own. Set initial breakpoints where you can test your hypothesis. At each stop, use what you observe to decide whether to inspect more values, step, move breakpoints, continue, or rerun after a change. You can do this unattended without pausing for confirmation.
+
+Model startup can be expensive. Avoid costly launches when static analysis meets the user's request. When runtime evidence matters, consider creating a lightweight debug configuration. For example, use a small, representative data sample, build only the cache entries you need, or skip unrelated preprocessing. Keep the conditions needed to reproduce the behavior you're investigating. For longer runs, set `max_runtime_seconds` to allow for both startup and inspection.
+
+When you finish, cancel the investigation, or encounter an error, clean up your own active headless session with `stop_debugging()`.
+
 ## Tool selection
 
-Do not mechanically call every debugger tool or force a fixed sequence. Pick the primitive that directly advances the investigation:
+Do not mechanically call every debugger tool or force a fixed sequence. If the user explicitly asks for a runtime check, verify it even when the answer seems obvious; if they ask for source analysis only, do not run the program. Pick the primitive that directly advances the investigation:
 
+- `get_debug_status(full=False)` — check whether the program is running or where and why it paused. You can inspect a paused session directly without calling this first.
+- `start_debugging(launch_name, breakpoints=[], max_runtime_seconds=3600)` — start a named `.vscode/launch.json` configuration with optional initial breakpoints. You can edit an existing configuration or create a new one as needed before launching.
+- `stop_debugging()` — stop a headless session started with `start_debugging()`. If you need to stop an IDE session, ask the user to stop it in the IDE.
+- `get_breakpoints()` — list current-session breakpoints.
+- `add_breakpoints(breakpoints)` — same list as initial breakpoints, e.g. `[{"file":"main.py","line":42}]`; optional `condition`, `hitCondition`, `logMessage`.
+- `remove_breakpoints(breakpoints)` — remove from the current session by `file` and `line` only.
+- `continue_execution()` — resume without waiting.
+- `wait_for_stop(timeout_seconds=30)` — wait for a pause or exit. If it returns `running`, the program is still executing. If reaching the target code takes much longer than expected, use `get_debug_output()` or other tools to help identify the slow step and try simplifying it in the debug configuration without changing the behavior under investigation.
+- `get_debug_output(lines=50)` — read recent output, available for five minutes after a headless run ends. IDE mode captures DAP output events only, not terminal contents.
+- `get_threads()` — list threads in the selected process.
 - `get_stack()` — establish the current location/call path and provide exact `file:line function` selectors for `frame_eval` or caller-frame `inspect_structure`;
 - `get_locals()` — inventory all local variable names with compact metadata;
 - `evaluate()` — execute Python directly inside the current paused runtime; this is the primary power tool for computation, experiments, transformations, validation, artifact generation, visualization, controlled mutation, and—with `frame_eval` inside its expression—real-object composition across active stack frames;
 - `inspect_structure()` — obtain a bounded structural map of one large/nested object in the current frame or an exact caller frame;
-- `step_over / step_into / step_out / run_to_line` — move execution when runtime progression is required;
+- `step_over()` — advance past the current statement.
+- `step_into()` — enter called code.
+- `step_out()` — run until the current function returns.
+- `run_to_line(file=..., line=..., reason=...)` — run to a reachable line and check where execution actually stopped.
 - `full=true` — obtain raw DAP/session diagnostics only when those raw fields themselves matter.
 
 Runtime observations have priority over assumptions inferred from source code. Clearly distinguish observed facts from subsequent inference.
@@ -129,7 +156,7 @@ Runtime mutation is a legitimate debugging technique, not a forbidden capability
 
 Be intentional about effects that persist after execution resumes. When an experiment is intended to be temporary, preserving/restoring the original value is often useful. Do not avoid a useful experiment merely because it changes runtime state.
 
-Execution-control permissions for `step_*` and cross-file `run_to_line` are separate rules; they do not limit Python execution performed through `evaluate`.
+IDE execution-control permissions for `step_*` and cross-file `run_to_line` do not limit Python execution through `evaluate`.
 
 ### Runtime visualization and artifact creation
 
@@ -171,7 +198,7 @@ Write a god_runner recipe only when the user explicitly asks for one. Base it on
 
 Use this workflow:
 
-1. Identify the active launch precisely: call `attach_debugpy(full=true)`, follow `selected_session.root_session_id` to the matching root session when needed, and copy that root session's `launch_name`. Inspect only that named configuration in `.vscode/launch.json`; never choose among configurations. If no root `launch_name` is available, ask the user. Ground the remaining recipe in relevant source lines, the current stack, and runtime code that actually succeeded.
+1. Identify the active launch precisely: call `get_debug_status(full=true)`, follow `selected_session.root_session_id` to the matching root session when needed, and copy that root session's `launch_name`. Inspect only that named configuration in `.vscode/launch.json`; never choose among configurations. If no root `launch_name` is available, ask the user. Ground the remaining recipe in relevant source lines, the current stack, and runtime code that actually succeeded.
 2. When practical, validate the final action at the intended pause through debugger-mcp before writing it. Copy `frame_eval` selectors from the current `get_stack()` output; never guess them.
 3. Create a normal Python file with editable inputs near the top, normally `WORKSPACE`, `LAUNCH`, `ARTIFACTS_DIR`, and `BREAKPOINTS`, followed by one `run(...)` call.
 4. Reuse the DAP `setBreakpoints` shape: each group contains `source` and `breakpoints`; each action breakpoint adds only `action` and optional `name`. Preserve useful standard fields such as `condition` or `hitCondition`.
@@ -224,7 +251,7 @@ Default tool results are text-first and compact **without silently dropping the 
 - `inspect_structure` is intentionally different: it is an explicitly bounded structural-summary tool and may report its declared depth/width/node/character/runtime limits.
 - Ordinary MCP tool results are sent once as `content.text`; debugger-mcp does not duplicate them into `structuredContent`.
 
-Use `full=true` only when detailed diagnostics are genuinely necessary for tools that expose it. `evaluate` and `inspect_structure` intentionally do not expose session/frame selection by DAP ID. `evaluate` has no full/session/frame/context or outer frame-selector mode: its public contract is `evaluate(expression[, timeout_seconds])`. For `get_stack`, `get_locals`, and the three step tools, full mode means raw DAP data without debugger-mcp field removal or string truncation. It is also available for `attach_debugpy` and `get_threads`.
+Use `full=true` only when detailed diagnostics are genuinely necessary for tools that expose it. `evaluate` and `inspect_structure` intentionally do not expose session/frame selection by DAP ID. `evaluate` has no full/session/frame/context or outer frame-selector mode: its public contract is `evaluate(expression[, timeout_seconds])`. For `get_stack`, `get_locals`, and the three step tools, full mode means raw DAP data without debugger-mcp field removal or string truncation. It is also available for `get_debug_status` and `get_threads`.
 
 **Any error, exception, or traceback is always complete original text: never summarize it and never truncate it.**
 
@@ -238,7 +265,7 @@ The MCP frontend workspace is resolved in this order:
 2. exactly one filesystem root returned by the MCP client's standard `roots/list` capability (used by Cursor since v0.6.3);
 3. the MCP stdio process cwd as a compatibility fallback.
 
-If the client exposes multiple MCP roots and no explicit frontend workspace is configured, do not silently choose the first root. Automatic session routing is ambiguous; use compact `attach_debugpy()` diagnosis and ask for a single-root workspace or an explicit frontend workspace if needed.
+If the client exposes multiple MCP roots and no explicit frontend workspace is configured, do not silently choose the first root. Use `get_debug_status(full=true)` for routing diagnostics and ask for a single-root workspace or an explicit frontend workspace if needed.
 
 - Each VSCode/Cursor root launch must explicitly provide `env.DEBUGGER_MCP_WORKSPACE=${workspaceFolder}`.
 - This launch/attach marker is the only source of **debug-session** workspace ownership. MCP Roots identify the Agent/frontend workspace; they do not assign DAP session ownership.
@@ -251,7 +278,7 @@ If the client exposes multiple MCP roots and no explicit frontend workspace is c
 
 A root process and its torchrun/debugpy subprocesses inherit the same workspace ownership.
 
-Normal debugging should not require listing or comparing sessions. Use `attach_debugpy()` for compact connection/routing diagnosis. Use `attach_debugpy(full=true)` for detailed session diagnosis or to identify the active root launch configuration from `selected_session`, `root_session_id`, and `launch_name`; never infer it from multiple `launch.json` entries. Compact mode may expose `client_workspace_source` and `mcp_root_count`; full mode may additionally expose the resolved MCP roots and a roots protocol error.
+Normal debugging should not require listing or comparing sessions. Use `get_debug_status()` for compact state. Use `get_debug_status(full=true)` for detailed session diagnosis or to identify the active root launch configuration from `selected_session`, `root_session_id`, and `launch_name`; never infer it from multiple `launch.json` entries. Full mode also includes the frontend workspace source, MCP roots and any roots protocol error.
 
 ## Current frame and current active call stack
 
@@ -362,7 +389,9 @@ Debugger MCP can control execution with:
 
 Execution control changes the program's current stop. Use it when moving execution materially helps the investigation, such as understanding control flow, reaching a relevant point, or verifying behavior after a change.
 
-### Stepping permission
+In a headless session you started, step, continue, and run to lines across files as needed. The permission rules below apply only to the user's IDE session.
+
+### Stepping in the IDE
 
 Before the first `step_over`, `step_into`, or `step_out` in a root debug run, ask the user once for permission to control execution with those three tools.
 
@@ -376,7 +405,7 @@ Use `run_to_line` when repeated one-line stepping would waste context and a mean
 
 For a same-file target, briefly reason about reachability and put that reasoning in `reason`. Check for unconditional returns, raises, branch boundaries, loop exits, and leaving the current function.
 
-For a cross-file target, state the target and purpose, obtain explicit user approval, then call with `cross_file_authorized=true`.
+For a cross-file target in the user's IDE, state the target and purpose. If the user has already requested the move or authorized cross-file execution for this task, skip the extra confirmation. Otherwise, ask first. Pass `cross_file_authorized=true` in either case. Omit this flag in your own headless session.
 
 Do not assume the requested line was reached. Inspect the actual result and current runtime location.
 
@@ -385,8 +414,8 @@ Do not assume the requested line was reached. Inspect the actual result and curr
 Use source search or static analysis without debugger calls when:
 
 - debugger-mcp is unavailable;
-- no matching workspace session is paused;
-- the question is purely static;
+- no matching workspace session is available and you cannot launch the program;
+- the user requests source analysis only, or static analysis fully meets the requested investigation;
 - runtime evidence genuinely cannot help answer the question.
 
 Do not use another project's stopped session as a fallback.

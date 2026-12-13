@@ -121,17 +121,17 @@ class DebuggerTools:
                     f"workspace_stopped={len(stopped_matching)}, "
                     f"unscoped={sum(1 for item in active if item.workspace_root is None)}. "
                     f"Add \"DEBUGGER_MCP_WORKSPACE\": \"${{workspaceFolder}}\" under this project's launch.json \"env\" object. "
-                    f"Call attach_debugpy(full=true) only when detailed session diagnosis is needed; "
+                    f"Call get_debug_status(full=true) only when detailed session diagnosis is needed; "
                     f"DAP cwd is diagnostic only and never assigns ownership."
                 )
             if active and require_stopped:
                 stopped = sum(1 for item in active if item.state.status == "stopped")
                 raise DAPError(
                     f"No stopped debug session is available. active_total={len(active)}, stopped_total={stopped}. "
-                    f"Call attach_debugpy(full=true) only when detailed session diagnosis is needed."
+                    f"Call get_debug_status(full=true) only when detailed session diagnosis is needed."
                 )
             raise DAPError(
-                f"No VS Code debug session is connected to the shared DAP proxy at "
+                f"No debug session is connected to the shared DAP proxy at "
                 f"{self.proxy.host}:{self.proxy.port}. Start the matching launch.json configuration first."
             )
         return session
@@ -148,7 +148,7 @@ class DebuggerTools:
         compact = {
             "proxy_host": self.proxy.host,
             "proxy_port": self.proxy.port,
-            "vscode_connected": bool(sessions),
+            "vscode_connected": any(not item.headless for item in sessions),
             "session_count": len(sessions),
             "client_workspace": workspace,
             "workspace_connected": bool(workspace_sessions),
@@ -884,7 +884,7 @@ class DebuggerTools:
         current_path = current.get("source_path")
         target_path = self._resolve_target_path(str(file), current_path)
         is_cross_file = not self._same_source_path(current_path, target_path)
-        if is_cross_file and not cross_file_authorized:
+        if is_cross_file and not cross_file_authorized and not session.interactive_headless:
             raise DAPError(
                 "Cross-file run_to_line requires explicit user permission. "
                 f"Current file={current_path!r}, target file={target_path!r}. "

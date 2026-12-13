@@ -57,7 +57,51 @@ def test_skill_supports_direct_runtime_visualization_and_artifacts():
 def test_packaged_skill_copies_are_identical():
     canonical = SKILL.read_text(encoding="utf-8")
     assert (ROOT / "cursor-skill" / "debugger-mcp" / "SKILL.md").read_text(encoding="utf-8") == canonical
-    assert (ROOT / "debugger-mcp-v0.9.3-SKILL.md").read_text(encoding="utf-8") == canonical
+
+
+def test_skill_description_extends_original_runtime_guidance():
+    original = (ROOT / "debugger-mcp-v0.9.3-SKILL.md").read_text(encoding="utf-8")
+    text = SKILL.read_text(encoding="utf-8")
+    description = text.split("---", 2)[1].split("description: ", 1)[1].strip()
+    previous = original.split("---", 2)[1].split("description: ", 1)[1].strip()
+    assert description.startswith(previous.split(". ", 1)[0])
+    inspection, recipe = previous.split(". ")[1:]
+    assert inspection.split(", and control short interactive debugging")[0] in description
+    assert recipe.split(", but never execute")[0] in description
+    assert "solid evidence before drawing conclusions" in description
+    assert "autonomously start and control headless debugging" in description
+    assert "unattended tasks" in description
+    assert "If a session is active, reuse it when relevant" in text
+
+
+def test_current_guides_cover_all_public_tools():
+    names = {tool["name"] for tool in TOOLS}
+    assert len(names) == 18
+    for path in (SKILL, ROOT / "TOOLS.md", ROOT / "TOOLS.zh-CN.md"):
+        text = path.read_text(encoding="utf-8")
+        assert "attach_debugpy" not in text
+        if path != SKILL:
+            assert "v0.10.0" in text
+        for name in names:
+            assert f"`{name}(" in text or f"`{name}`" in text, (path, name)
+
+
+def test_skill_supports_unattended_debugging_and_preserves_ide_control():
+    text = SKILL.read_text(encoding="utf-8")
+    assert "Avoid costly launches when static analysis meets the user's request" in text
+    assert "explicitly asks for a runtime check, verify it" in text
+    assert "source analysis only, do not run the program" in text
+    launch = _tool("start_debugging")["description"]
+    assert "autonomously" in launch
+    assert "user authorization" not in launch
+    assert "without pausing for confirmation" in text
+    assert "Stepping in the IDE" in text
+    assert "Omit this flag in your own headless session" in text
+    assert "Never stop an IDE session" in text
+    assert "clean up your own active headless session with `stop_debugging()`" in text
+    assert "inspect a paused session directly without calling this first" in text
+    assert "If it returns `running`, the program is still executing" in text
+    assert "DAP output events only, not terminal contents" in text
 
 
 def test_skill_keeps_evaluate_interface_minimal_and_uses_frame_eval():
@@ -96,7 +140,7 @@ def test_skill_makes_agent_generated_god_runner_recipe_the_default_handoff():
     text = SKILL.read_text(encoding="utf-8")
     assert "Write a god_runner recipe only when the user explicitly asks for one" in text
     assert "do not merely explain the format" in text
-    assert "call `attach_debugpy(full=true)`" in text
+    assert "call `get_debug_status(full=true)`" in text
     assert "follow `selected_session.root_session_id` to the matching root session" in text
     assert "copy that root session's `launch_name`" in text
     assert "Inspect only that named configuration in `.vscode/launch.json`; never choose among configurations" in text

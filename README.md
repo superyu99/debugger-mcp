@@ -6,7 +6,7 @@ A lightweight runtime-debugging MCP for Claude Code, Cursor, VSCode/Cursor Debug
 
 ## Design Philosophy
 
-The design goal is human–agent collaboration: users start debugging in VSCode/Cursor, set the initial breakpoint, and observe execution; the Agent reads the real call stack and variables, runs Python directly in the paused process for experiments, visualization, and validation, and controls stepping or running to a target line when authorized.
+The design goal is human–agent collaboration: users start debugging in VSCode/Cursor, set the initial breakpoint, and observe execution; the Agent reads the real call stack and variables, runs Python directly in the paused process for experiments, visualization, and validation, and controls stepping or running to a target line when authorized. Interactive headless debugging also lets the Agent reuse `launch.json` to start a session, set breakpoints, inspect runtime state, and end the session without the user having to stay involved throughout.
 
 ## Architecture
 
@@ -197,10 +197,10 @@ This returns each worker to its project's adapter group instead of routing it in
 When several workers exist, call:
 
 ```text
-attach_debugpy
+get_debug_status(full=true)
 ```
 
-`attach_debugpy` can diagnose workers by `session_id / process_id / subprocess_id / process_name / debug_state`. `evaluate` does not expose `session_id`; it always targets the latest genuinely stopped session in the current workspace. To inspect a specific worker, make that worker the current stopped session or use a diagnostic/read tool that still supports explicit session selection.
+Use `session_id`, `process_id`, `subprocess_id`, `process_name`, and `debug_state` to tell workers apart. `evaluate` takes no `session_id` and always runs in the most recently paused session in the current workspace. To inspect a particular worker, pause it next or use a tool that accepts `session_id` to inspect its stack and variables.
 
 Confirm the rank of the automatically selected worker:
 
@@ -238,6 +238,8 @@ Fully exit and restart Claude Code after replacing the Skill.
 
 ## Usage
 
+### Collaborate in the IDE
+
 After completing the installation and MCP/VSCode configuration above:
 
 1. Select the desired debug configuration in the VSCode/Cursor **Run and Debug** panel.
@@ -245,7 +247,19 @@ After completing the installation and MCP/VSCode configuration above:
 3. Tell the Agent in chat that the program is paused and discuss the current runtime directly. You can ask it to inspect locals, the call stack, or object structure; run temporary calculations; validate a hypothesis; or visualize and save runtime data.
 4. To move execution, ask the Agent to use `step_over`, `step_into`, `step_out`, or `run_to_line`. Running to a line in another file requires explicit user authorization.
 
-The user always decides which debug task to start, where to set the initial breakpoint, and whether the Agent may control execution. The Agent reads and operates on the real paused runtime.
+In the IDE, you decide which task to launch, where to set the initial breakpoint, and when to let the Agent control execution.
+
+### Interactive headless debugging
+
+Just describe what you want to find out. For example, open `examples/` as your workspace and ask:
+
+> Does `transform` in `demo.py` handle the first element the same way as the rest? Check the actual inputs and outputs.
+
+The Agent can select `Python: Demo through Debugger MCP` from `.vscode/launch.json`, set a breakpoint in `helper`, and compare its input and return value with the calculations for the remaining elements.
+
+This also works for unattended tasks. When refactoring a data pipeline, for example, the Agent can launch the debugger as needed, compare outputs for the same input before and after the change, and end the session. You can review the investigation in chat when you return.
+
+If you’re already debugging in the IDE, the Agent can use that session. `stop_debugging()` only ends an Agent-started headless run, leaving your IDE session intact.
 
 ## Further Documentation
 
@@ -292,16 +306,12 @@ Claude Code：
 Expected:
 
 ```text
-debugger · connected · 10 tools
+debugger · connected · 18 tools
 ```
 
-After hitting a breakpoint, call:
+Call `get_debug_status()` at any time to see whether the workspace is `idle`, `running`, or `stopped`. If the program is already paused, you can inspect the stack and variables directly.
 
-```text
-attach_debugpy
-```
-
-The result should include:
+For example, after hitting a breakpoint, `get_debug_status(full=true)` should include:
 
 ```text
 client_workspace

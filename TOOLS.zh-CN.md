@@ -2,7 +2,7 @@
 
 # 工具介绍
 
-debugger-mcp 提供 10 个 MCP 工具，并额外提供复用同一套调试基础设施的 god_runner 自动化模式。本文先说明工具和运行模型，再分别介绍读取检查、执行控制与自动化用法。
+debugger-mcp v0.10.0 提供 18 个 MCP 工具。无论是用户在 IDE 中启动调试，还是 Agent 启动无头调试，查看变量、执行 Python 和控制程序运行的方式都一样。要在多个样本上重复已验证的操作，可以用 god_runner 自动执行。
 
 ## 目录
 
@@ -16,7 +16,15 @@ debugger-mcp 提供 10 个 MCP 工具，并额外提供复用同一套调试基�
 
 | 类别 | 工具 | 用途 |
 |---|---|---|
-| 连接与定位 | `attach_debugpy` | 查看连接状态、workspace 路由和当前选中的调试 session |
+| 状态 | `get_debug_status(full=False)` | 查看程序是否在运行、停在哪里以及为什么暂停 |
+| 无头调试 | `start_debugging(launch_name, breakpoints=[], max_runtime_seconds=3600)` | 按 `launch.json` 中的配置名启动，可同时设置初始断点 |
+| 无头调试 | `stop_debugging()` | 结束 Agent 启动的无头调试，不影响 IDE 会话 |
+| 当前会话 | `add_breakpoints(breakpoints)` | 添加源码断点或日志点 |
+| 当前会话 | `remove_breakpoints(breakpoints)` | 按文件和行号删除断点 |
+| 当前会话 | `get_breakpoints()` | 查看断点位置及调试器是否已验证该断点 |
+| 执行控制 | `continue_execution()` | 恢复执行，不等待下一次暂停 |
+| 执行控制 | `wait_for_stop(timeout_seconds=30)` | 等待程序暂停或退出；超时时若仍在运行，返回 `running` |
+| 输出 | `get_debug_output(lines=50)` | 查看最近几行程序输出，无头调试结束后仍可查看 5 分钟 |
 | 连接与定位 | `get_threads` | 列出当前调试进程中的线程 |
 | 连接与定位 | `get_stack` | 获取当前活动调用栈，并为跨帧读取提供精确位置 |
 | 运行时检查 | `get_locals` | 查看当前暂停帧的全部局部变量 |
@@ -28,6 +36,26 @@ debugger-mcp 提供 10 个 MCP 工具，并额外提供复用同一套调试基�
 | 执行控制 | `run_to_line` | 使用临时断点运行到指定源码行 |
 
 `frame_eval(expression, file, line, function)` 是 `evaluate` 和 god_runner action 内置的跨帧访问能力，不是独立的 MCP 工具。
+
+### 无头启动与交互调试
+
+如果程序已经停在 IDE 的断点上，可以直接用 `get_stack()`、`get_locals()` 或 `evaluate()` 检查现场。修改 IDE 断点或控制程序执行前，先征得用户同意。
+
+工作区没有活动会话时，Agent 可以根据调查需要自行启动无头调试。以 `examples/` 为工作区，下面的调用会在 `helper` 处理第一个元素时暂停：
+
+```python
+start_debugging(
+    launch_name="Python: Demo through Debugger MCP",
+    breakpoints=[{"file": "demo.py", "line": 2, "condition": "value == 1"}],
+    max_runtime_seconds=120,
+)
+```
+
+如果启动后程序还在运行，用 `wait_for_stop()` 等待。它只等待，不会让程序继续执行。命中断点后，用 `evaluate("value")` 查看传入的值。想知道 `helper` 返回什么，可以调用 `add_breakpoints(breakpoints=[{"file": "demo.py", "line": 4}])`，再用 `continue_execution()` 继续运行。停在第 4 行时，`evaluate("doubled")` 就是即将返回的值。
+
+初始断点和后续添加的断点都支持 `condition`、`hitCondition` 和 `logMessage`。删除断点只需指定文件和行号，例如 `remove_breakpoints(breakpoints=[{"file": "demo.py", "line": 4}])`。
+
+等待超时后，可以用 `get_debug_output()` 看看程序运行到了哪一步。在 IDE 中，这个工具只能看到调试器通过 DAP 转发的输出，看不到仅写入终端的内容。调查结束或途中出错时，如果 Agent 启动的无头会话还在，用 `stop_debugging()` 结束它。
 
 ## 核心运行机制
 
@@ -45,14 +73,14 @@ v0.6.3+ 的 frontend workspace 解析优先级：
 
 Cursor 会在支持 Roots 时通过 MCP 协议提供当前项目 root，因此即使 Cursor 从 `/root` 启动 stdio MCP，`client_workspace` 也会被更新为实际项目路径，而不是错误地保持 `/root`。
 
-`attach_debugpy()` 额外返回：
+`get_debug_status(full=true)` 提供路由诊断：
 
 ```text
 client_workspace_source   # env / explicit / mcp_roots / cwd / mcp_roots_ambiguous
 mcp_root_count
 ```
 
-`attach_debugpy(full=true)` 还会返回 `mcp_roots` 和 `mcp_roots_error` 方便协议诊断。
+协议诊断可查看 `mcp_roots` 和 `mcp_roots_error`。
 
 如果客户端暴露多个 roots，MCP Roots 只表达“这些目录都在当前上下文范围内”，并不表达“哪个是当前活动项目”。debugger-mcp 不会猜第一个 root；此时自动 session 路由会明确提示歧义，可改为单 root workspace，或显式设置 `DEBUGGER_MCP_WORKSPACE`。
 
@@ -89,7 +117,7 @@ Agent B 默认读取 B 的最后停点
 
 `cwd`、`program`、`args` 和栈顶源码路径可能经过子目录、符号链接、容器挂载、多根工作区或公共运行目录。v0.6.0 不使用这些信息猜测 session 归属。
 
-DAP `cwd` 只会作为 `launch_cwd` 出现在 `attach_debugpy` 和错误诊断中，帮助发现配置写错；它不参与 session 选择。这样宁可明确提示“当前 workspace 没有匹配 session”，也不会把 A 项目的 Claude 静默连到 B 项目。
+DAP `cwd` 只会作为 `launch_cwd` 出现在 `get_debug_status(full=true)` 和错误诊断中，帮助发现配置写错；它不参与 session 选择。这样宁可明确提示“当前 workspace 没有匹配 session”，也不会把 A 项目的 Claude 静默连到 B 项目。
 
 `DEBUGGER_MCP_WORKSPACE` 会在代理转发 `launch/attach` 给 debugpy 前被移除，因此不会进入训练进程。其他 `env` 项保持不变。torchrun/debugpy 子 session 通过内部请求继承 root 的显式标记。
 
@@ -105,7 +133,7 @@ DAP `cwd` 只会作为 `launch_cwd` 出现在 `attach_debugpy` 和错误诊断�
 
 普通工具调用不会返回所有调试 session，也不要求 Agent 逐个判断。未传入 `session_id` 时，daemon 直接选择当前 MCP frontend workspace 内最后停止的 session。
 
-`attach_debugpy()` 默认只返回紧凑状态：总 session 数、当前 workspace 匹配数、停止数以及自动选中的 session。`attach_debugpy(full=true)` 返回完整 session 元数据；生成 recipe 时可由 `selected_session.root_session_id` 定位 root session，并读取其 `launch_name`，避免在多个 launch 配置中猜测。
+`get_debug_status()` 可在启动前（`idle`）、运行中（`running`）及暂停时（`stopped`）调用。活动会话显示 `mode`（`ide` 或 `headless`）、`launch_name`、`elapsed_seconds` 和 `processes`；暂停时还显示位置和原因。生成 recipe 时用 `get_debug_status(full=true)`，沿 `selected_session.root_session_id` 定位根会话并确认 `launch_name`。
 
 普通工具找不到匹配 session 时只返回计数和配置提示，不再把所有活动 session 摘要塞入错误消息。`cwd` 仍只用于诊断，不参与 workspace 归属或自动路由。
 
@@ -178,7 +206,7 @@ target hit: projects/vfm/head.py:1350 forward
 
 只有调用者主动传 `get_stack(levels=N)` 时，stack 才允许返回 N 层切片并明确提示剩余 frame 数。
 
-`get_threads(full=true)`、`get_stack(full=true)`、`step_*(full=true)`、`get_locals(full=true)` 与 `attach_debugpy(full=true)` 用于诊断；`evaluate` 不再暴露 full 模式，其结果始终只返回完整 expression result。
+`get_threads(full=true)`、`get_stack(full=true)`、`step_*(full=true)`、`get_locals(full=true)` 与 `get_debug_status(full=true)` 用于诊断；`evaluate` 不再暴露 full 模式，其结果始终只返回完整 expression result。
 
 MCP tool result 只发送一次 `content.text`，不再把相同信息复制到 `structuredContent`。
 
@@ -465,18 +493,14 @@ run_to_line(
 → 清理临时断点并恢复用户断点
 ```
 
-同文件目标可由 Agent 在说明可达性后使用；跨文件目标必须先得到用户明确同意，并传入：
-
-```text
-cross_file_authorized=true
-```
+用 `reason` 简要说明为什么能运行到目标行。Agent 在自己启动的无头调试中可以直接跨文件运行。在用户的 IDE 会话中，跨文件运行前需要征得用户明确同意，并传入 `cross_file_authorized=true`。
 
 ## god_runner 自动化模式
 
 ### 使用流程
 
 1. 保留项目已经存在的 `.vscode/launch.json`。god_runner 按 `name` 读取其中一个 configuration；`${workspaceFolder}` 和 `${env:NAME}` 会展开。v0.8.2 起保留原有 `console`。当 debugpy 请求 `runInTerminal` 时，程序直接连接到用户启动 recipe 的当前终端，因此原程序 stdout/stderr、进度条和 torchrun worker 输出可见。
-2. 用户明确要求 Agent 生成 recipe，例如：“把刚才验证过的可视化做成 god_runner recipe，保存为 `god_run.py`”。Agent 先用 `attach_debugpy(full=true)` 精确取得实际 root `launch_name`，只读取 `.vscode/launch.json` 中的同名配置，再把已验证的 `evaluate()`、绘图或 dump 代码整理成断点 action；用户不需要手工复制代码。
+2. 用户明确要求 Agent 生成 recipe，例如：“把刚才验证过的可视化做成 god_runner recipe，保存为 `god_run.py`”。Agent 先用 `get_debug_status(full=true)` 精确取得实际 root `launch_name`，只读取 `.vscode/launch.json` 中的同名配置，再把已验证的 `evaluate()`、绘图或 dump 代码整理成断点 action；用户不需要手工复制代码。
 3. Agent 报告 recipe 路径、launch 名称、断点位置、输出路径和运行方法，到此结束，不启动 recipe。
 4. 用户检查后自行运行该 Python 文件。god_runner 随后自动完成断点 action 和 continue，无需启动 MCP、无需按 F5、无需手动 continue。
 

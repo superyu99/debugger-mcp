@@ -2,6 +2,8 @@
 
 `debugger-mcp/SKILL.md` is optional but recommended. It teaches the Agent that debugger-mcp is a runtime-evidence source to use proactively when runtime facts matter, while avoiding unnecessary calls when static analysis is sufficient. It preserves workspace-scoped session selection, compact inspection defaults, latest-frame evaluation, execution-control permissions, and `run_to_line` safety rules.
 
+v0.10.0 adds [interactive headless debugging and breakpoint management](../TOOLS.md#tool-overview) alongside IDE debugging.
+
 v0.9.3 tells Agents to pass multi-statement Python directly to `evaluate`, using dynamic execution only when the task requires it and keeping every `frame_eval(...)` call outside the dynamic string. The tool protocol is unchanged.
 
 v0.9.2 removes `evaluate`'s outer `file/line/function` selector. `evaluate` always runs in the current top frame; every access to another frame still present in the current active call stack uses `frame_eval(expression, file, line, function)` inside the expression. DAP frame IDs remain internal, and the same `frame_eval` call can be copied into a god_runner action. This supersedes the older v0.7.0 outer-selector behavior described below.

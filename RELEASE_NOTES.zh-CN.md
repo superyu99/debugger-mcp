@@ -2,6 +2,19 @@
 
 # Release Notes
 
+## v0.10.0 — 无头交互调试
+
+即使无人值守，Agent 也可以按需选用 `.vscode/launch.json` 中的配置启动调试。程序停在断点后，Agent 可以像在 IDE 调试时一样查看调用栈、检查变量、执行 Python，再根据实际结果决定下一步查什么。单步、继续执行和跨文件运行到指定行都可以由 Agent 在自己的无头会话中独立完成。
+
+- `start_debugging` 可在启动时设置初始断点。工作区已有调试会话时不会重复启动。`stop_debugging` 只结束 Agent 启动的无头调试。
+- `get_breakpoints`、`add_breakpoints` 和 `remove_breakpoints` 可在调试过程中查看、添加和删除断点。
+- `continue_execution` 让程序继续运行。`wait_for_stop` 等待下一次暂停或退出，等待超时不会中断程序。
+- `get_debug_output` 可查看最近的程序输出。无头调试结束后，输出保留 5 分钟。IDE 模式下只能看到通过 DAP 转发的内容。
+
+`attach_debugpy` 更名为 `get_debug_status()`，用来查询状态，无需在使用其他工具前调用。完整诊断信息见 `get_debug_status(full=true)`。原有 9 个检查和执行工具的用法不变。详见[工具总览](TOOLS.zh-CN.md#工具总览)。
+
+## 历史版本
+
 v0.9.3 仅补充 `evaluate` 用法：多语句 Python 直接传入，不要为此套 `exec/eval/compile`；确需动态执行代码时，把所有 `frame_eval(...)` 调用写在动态字符串外。执行代码、参数和返回协议均未改变。
 
 v0.9.2 统一 `evaluate` 的活动调用栈访问接口：公开参数只保留 `expression` 和可选的 `timeout_seconds`，删除外层 `file/line/function` 选帧；访问当前活动调用栈中的其他帧时，一律在表达式内部使用 `frame_eval(expression, file, line, function)`。DAP `frameId` 继续仅作为内部实现。交互式 `evaluate` 与 god_runner action 使用相同的 `frame_eval` 写法，代码可直接复制。已经返回、不再出现在当前 `get_stack()` 中的帧无法访问。此项变更取代下方旧版本记录中的外层 caller selector 用法。

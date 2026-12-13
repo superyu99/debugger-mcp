@@ -1,14 +1,18 @@
 from __future__ import annotations
 
 import asyncio
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from ..dap import DAPError, read_dap_message, write_dap_message
 
 
 class DAPClient:
-    def __init__(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+    def __init__(
+        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter,
+        *, output_sink: Optional[Callable[[str], None]] = None,
+    ) -> None:
         self.reader, self.writer = reader, writer
+        self._output_sink = output_sink
         self._lock, self._seq = asyncio.Lock(), 0
         self._pending: dict[int, asyncio.Future[dict[str, Any]]] = {}
         self.messages: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
@@ -22,26 +26,36 @@ class DAPClient:
                     future = self._pending.pop(int(message.get("request_seq", -1)), None)
                     if future is not None and not future.done():
                         future.set_result(message)
+                elif self._output_sink is not None and message.get("event") == "output":
+                    # Don't queue unbounded output while waiting for launch/configuration.
+                    self._output_sink(str((message.get("body") or {}).get("output") or ""))
                 else:
                     await self.messages.put(message)
-        except (EOFError, ConnectionError, asyncio.IncompleteReadError) as exc:
+        except Exception as exc:
             await self.messages.put({"type": "closed", "error": str(exc)})
+            for future in self._pending.values():
+                if not future.done():
+                    future.set_exception(DAPError(f"DAP connection closed: {exc}"))
+            self._pending.clear()
 
     async def request(self, command: str, arguments: Optional[dict[str, Any]] = None, timeout: float = 60.0) -> dict[str, Any]:
+        if self.task.done():
+            raise DAPError("DAP connection closed")
         self._seq += 1
         seq = self._seq
         future = asyncio.get_running_loop().create_future()
         self._pending[seq] = future
-        await write_dap_message(
-            self.writer,
-            {"seq": seq, "type": "request", "command": command, "arguments": arguments or {}},
-            self._lock,
-        )
         try:
+            await write_dap_message(
+                self.writer,
+                {"seq": seq, "type": "request", "command": command, "arguments": arguments or {}},
+                self._lock,
+            )
             response = await asyncio.wait_for(future, timeout)
         except asyncio.TimeoutError as exc:
-            self._pending.pop(seq, None)
             raise DAPError(f"god_runner DAP request timed out after {timeout:g}s: {command}") from exc
+        finally:
+            self._pending.pop(seq, None)
         if not response.get("success", False):
             body = response.get("body") or {}
             error = body.get("error") if isinstance(body, dict) else None

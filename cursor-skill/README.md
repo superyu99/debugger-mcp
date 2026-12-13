@@ -2,6 +2,8 @@
 
 Copy `debugger-mcp/SKILL.md` into Cursor's supported Skill location if you want the Agent to follow debugger-mcp's runtime-first investigation and execution-control rules.
 
+v0.10.0 adds [interactive headless debugging and breakpoint management](../TOOLS.md#tool-overview) alongside IDE debugging.
+
 v0.9.3 tells Agents to pass multi-statement Python directly to `evaluate`, using dynamic execution only when the task requires it and keeping every `frame_eval(...)` call outside the dynamic string. The tool protocol is unchanged.
 
 v0.9.2 removes `evaluate`'s outer `file/line/function` selector. `evaluate` always runs in the current top frame; every access to another frame still present in the current active call stack uses `frame_eval(expression, file, line, function)` inside the expression. DAP frame IDs remain internal, and the same `frame_eval` call can be copied into a god_runner action. This supersedes the older v0.7.0 outer-selector behavior described below.

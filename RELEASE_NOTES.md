@@ -2,6 +2,19 @@
 
 # Release Notes
 
+## v0.10.0 — Interactive headless debugging
+
+The Agent can now start a headless session from `.vscode/launch.json` as needed, even during unattended tasks. At each breakpoint, it can inspect the stack and variables, run Python, and decide what to check next, just as it would in an IDE session. In its own headless session, the Agent can step, continue, and run to a line in another file without waiting for confirmation.
+
+- `start_debugging` accepts initial breakpoints and won’t start a second session in the same workspace. `stop_debugging` ends only an Agent-started headless run.
+- `get_breakpoints`, `add_breakpoints`, and `remove_breakpoints` let the Agent inspect and edit breakpoints during a session.
+- `continue_execution` resumes the program. `wait_for_stop` waits for a pause or exit without interrupting the program if the wait times out.
+- `get_debug_output` shows recent output for up to five minutes after a headless run ends. In IDE sessions, only output forwarded over DAP is available.
+
+`get_debug_status()` replaces `attach_debugpy`. You can check the current state whenever you need it or call other tools directly. Use `get_debug_status(full=true)` for diagnostics. The nine existing inspection and execution tools work as before. See the [tool overview](TOOLS.md#tool-overview).
+
+## Earlier releases
+
 v0.9.3 only expands `evaluate` usage guidance: pass multi-statement Python directly instead of wrapping it in `exec/eval/compile`; when dynamic execution is genuinely needed, keep all `frame_eval(...)` calls outside the dynamic string. Execution, parameters, and return protocols are unchanged.
 
 v0.9.2 unifies active-stack access for `evaluate`: its public parameters are now only `expression` and optional `timeout_seconds`; outer `file/line/function` frame selection was removed. Access another frame in the active stack with `frame_eval(expression, file, line, function)` inside the expression. DAP `frameId` remains internal. Interactive `evaluate` and god_runner actions use identical `frame_eval` syntax, so code can be copied directly. Frames that have returned and no longer appear in `get_stack()` cannot be accessed. This supersedes the outer caller-selector syntax recorded in older entries below.

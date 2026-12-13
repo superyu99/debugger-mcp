@@ -235,7 +235,7 @@ async def main():
     child = await asyncio.wait_for(vscode.child_ready.get(), 25)
     await child.event("stopped", timeout=25)
 
-    status = await client.call("attach_debugpy", {"full": True})
+    status = await client.call("get_debug_status", {"full": True})
     assert status["session_count"] == 2, status
     roots = [item for item in status["sessions"] if item["session_kind"] == "root"]
     children = [item for item in status["sessions"] if item["session_kind"] == "subprocess"]

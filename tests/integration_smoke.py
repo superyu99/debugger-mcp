@@ -130,11 +130,25 @@ async def main():
     await vscode.event("stopped")
 
     status_a, status_b = await asyncio.gather(
-        client_a.call("attach_debugpy"),
-        client_b.call("attach_debugpy"),
+        client_a.call("get_debug_status", {"full": True}),
+        client_b.call("get_debug_status", {"full": True}),
     )
     assert status_a["selected_session_id"] == status_b["selected_session_id"] == 1
     assert status_a["selected_stop_id"] == status_b["selected_stop_id"] == 1
+    assert status_a["mode"] == "ide" and status_a["line"] == 9
+    assert "IDE terminal" in (await client_a.call("get_debug_output"))["__mcp_text__"]
+    for method, arguments in [("start_debugging", {"launch_name": "smoke"}), ("stop_debugging", {})]:
+        try:
+            await client_a.call(method, arguments)
+        except DAPError as exc:
+            assert "Active debug session" in str(exc) or "IDE sessions" in str(exc)
+        else:
+            raise AssertionError(f"{method} should not displace an IDE session")
+    points = {"breakpoints": [{"file": "examples/demo.py", "line": 2}]}
+    await client_a.call("add_breakpoints", points)
+    assert (await vscode.event("breakpoint"))["body"]["reason"] == "new"
+    await client_a.call("remove_breakpoints", points)
+    assert (await vscode.event("breakpoint"))["body"]["reason"] == "removed"
 
     # One get_locals resolves the top frame. Later evaluate from another Claude
     # frontend reuses the daemon's shared frame cache.

@@ -7,6 +7,7 @@ import logging
 import os
 import tempfile
 import time
+from collections import deque
 from pathlib import Path
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
@@ -122,13 +123,19 @@ class DAPSession:
     last_stop_sequence: int = 0
     stop_sequence_provider: Optional[Callable[[], int]] = None
     last_activity_monotonic: float = field(default_factory=time.monotonic)
+    started_at: float = field(default_factory=time.monotonic, init=False)
+    headless: bool = field(default=False, init=False)
+    interactive_headless: bool = field(default=False, init=False)
+    on_debug_change: Optional[Callable[[], None]] = field(default=None, init=False, repr=False)
+    _output: deque[str] = field(default_factory=deque, init=False, repr=False)
+    _output_size: int = field(default=0, init=False)
 
     _backend_seq: int = 1_000_000
     _frontend_seq: int = 1
     _backend_write_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     _frontend_write_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     _frontend_requests: dict[int, int] = field(default_factory=dict)
-    _frontend_breakpoint_counts: dict[int, int] = field(default_factory=dict)
+    _frontend_breakpoints: dict[int, tuple[str, dict[str, Any], int]] = field(default_factory=dict)
     _reverse_requests: dict[int, int] = field(default_factory=dict)
     _mcp_requests: dict[int, asyncio.Future[dict[str, Any]]] = field(default_factory=dict)
     _mcp_request_meta: dict[int, tuple[str, float, float]] = field(default_factory=dict)
@@ -143,9 +150,10 @@ class DAPSession:
     _frame_versions: dict[int, tuple[int, int]] = field(default_factory=dict)
     stack_trace_request_count: int = 0
 
-    # VS Code owns the persistent breakpoint list. Temporary run-to-line
-    # breakpoints are merged only in the adapter-facing request, so the editor
-    # does not need a companion extension and user breakpoints are preserved.
+    # The latest frontend snapshot and explicit MCP edits share a persistent
+    # list. Never include run-to-line targets in that list or frontend replies.
+    _breakpoint_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    _breakpoint_results: dict[str, dict[int, dict[str, Any]]] = field(default_factory=dict)
     _user_breakpoint_args: dict[str, dict[str, Any]] = field(default_factory=dict)
     _temporary_breakpoints: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
     _active_run_to_line: Optional[dict[str, Any]] = None
@@ -158,6 +166,11 @@ class DAPSession:
     def next_backend_seq(self) -> int:
         self._backend_seq += 1
         return self._backend_seq
+
+    def recent_output(self, lines: int) -> str:
+        if lines <= 0:
+            return ""
+        return "".join("".join(self._output).splitlines(keepends=True)[-lines:])
 
     def next_frontend_seq(self) -> int:
         self._frontend_seq += 1
@@ -356,6 +369,13 @@ class DAPSession:
     def prepare_for_step(self) -> None:
         self._stopped_event.clear()
 
+    def mark_resumed(self) -> None:
+        self.state.status = "running"
+        self.state.stopped_thread_id = None
+        self.state.stop_reason = None
+        self._invalidate_frame_cache()
+        self._stopped_event.clear()
+
     async def wait_until_stopped(self, timeout: float) -> DebugState:
         try:
             await asyncio.wait_for(self._stopped_event.wait(), timeout=timeout)
@@ -369,6 +389,13 @@ class DAPSession:
 
     async def forward_frontend_message(self, message: dict[str, Any]) -> None:
         """Forward one already-read VS Code DAP message to this session's adapter."""
+        if message.get("type") == "request" and message.get("command") == "setBreakpoints":
+            async with self._breakpoint_lock:
+                await self._forward_message(message)
+        else:
+            await self._forward_message(message)
+
+    async def _forward_message(self, message: dict[str, Any]) -> None:
         message_type = message.get("type")
         outgoing = copy.deepcopy(message)
         if message_type == "request":
@@ -379,7 +406,10 @@ class DAPSession:
             self._frontend_requests[backend_seq] = int(message["seq"])
             if command == "setBreakpoints":
                 user_count = self._capture_and_merge_user_breakpoints(outgoing)
-                self._frontend_breakpoint_counts[backend_seq] = user_count
+                source = (outgoing.get("arguments") or {}).get("source")
+                if isinstance(source, dict):
+                    key = self._source_key(source)
+                    self._frontend_breakpoints[backend_seq] = (key, self._user_breakpoint_args[key], user_count)
             outgoing["seq"] = backend_seq
             if command in _AUDITED_IDE_COMMANDS:
                 _audit(
@@ -446,11 +476,14 @@ class DAPSession:
                     frontend_request_seq = self._frontend_requests.pop(request_seq, None)
                     if frontend_request_seq is not None:
                         outgoing = copy.deepcopy(message)
-                        user_count = self._frontend_breakpoint_counts.pop(request_seq, None)
-                        if user_count is not None:
+                        pending = self._frontend_breakpoints.pop(request_seq, None)
+                        if pending is not None:
+                            key, snapshot, user_count = pending
                             body = outgoing.get("body")
                             if isinstance(body, dict) and isinstance(body.get("breakpoints"), list):
                                 body["breakpoints"] = body["breakpoints"][:user_count]
+                                if message.get("success") and self._user_breakpoint_args.get(key) is snapshot:
+                                    self._record_breakpoint_results(key, snapshot, body)
                         outgoing["seq"] = self.next_frontend_seq()
                         outgoing["request_seq"] = frontend_request_seq
                         await write_dap_message(self.frontend_writer, outgoing, self._frontend_write_lock)
@@ -528,16 +561,48 @@ class DAPSession:
         user_arguments = copy.deepcopy(arguments)
         user_breakpoints = user_arguments.get("breakpoints")
         if not isinstance(user_breakpoints, list):
-            user_breakpoints = []
+            user_breakpoints = [{"line": n} for n in (arguments.get("lines") or []) if type(n) is int]
             user_arguments["breakpoints"] = user_breakpoints
         self._user_breakpoint_args[key] = user_arguments
-        outgoing["arguments"] = self._merged_breakpoint_arguments(key, user_arguments)
+        self._breakpoint_results.pop(key, None)
+        if self._temporary_breakpoints.get(key):
+            outgoing["arguments"] = self._merged_breakpoint_arguments(key, user_arguments, frontend=True)
         return len(user_breakpoints)
+
+    def _record_breakpoint_results(self, key: str, arguments: dict[str, Any], body: dict[str, Any]) -> None:
+        # DAP returns breakpoints in request order, potentially on different lines.
+        temporary = self._temporary_breakpoints.get(key, [])
+        persistent = self._user_breakpoint_args.get(key, {}).get("breakpoints", [])
+        self._breakpoint_results[key] = {
+            point["line"]: dict(result)
+            for point, result in zip(arguments["breakpoints"], body.get("breakpoints") or [])
+            if isinstance(point, dict) and type(point.get("line")) is int and isinstance(result, dict)
+            and (point not in temporary or point in persistent)
+        }
+
+    def _update_breakpoint_result(self, body: dict[str, Any]) -> None:
+        point = body.get("breakpoint")
+        if not isinstance(point, dict) or type(point.get("id")) is not int:
+            return
+        for results in self._breakpoint_results.values():
+            for result in results.values():
+                if result.get("id") == point["id"]:
+                    result.update(point)
+                    if body.get("reason") == "removed":
+                        result["verified"] = False
+                    return
+
+    async def send_breakpoint_event(self, reason: str, breakpoint: dict[str, Any]) -> None:
+        await write_dap_message(self.frontend_writer, {
+            "seq": self.next_frontend_seq(), "type": "event", "event": "breakpoint",
+            "body": {"reason": reason, "breakpoint": breakpoint},
+        }, self._frontend_write_lock)
 
     def _merged_breakpoint_arguments(
         self,
         key: str,
         base_arguments: Optional[dict[str, Any]] = None,
+        *, frontend: bool = False,
     ) -> dict[str, Any]:
         if base_arguments is None:
             base_arguments = self._user_breakpoint_args.get(key)
@@ -549,7 +614,18 @@ class DAPSession:
         user_breakpoints = merged.get("breakpoints")
         if not isinstance(user_breakpoints, list):
             user_breakpoints = []
-        merged["breakpoints"] = user_breakpoints + copy.deepcopy(self._temporary_breakpoints.get(key, []))
+        active = self._active_run_to_line
+        if not frontend and active and active["normalized_path"] == key:
+            if active.get("resume_line") is not None and not active["borrowed_user_breakpoint"]:
+                user_breakpoints = [p for p in user_breakpoints if p.get("line") != active["resume_line"]]
+        merged["breakpoints"] = user_breakpoints
+        for point in self._temporary_breakpoints.get(key, []):
+            if point not in user_breakpoints:
+                user_breakpoints.append(dict(point))
+                if active:
+                    active["borrowed_user_breakpoint"] = False
+        if "lines" in merged:
+            merged["lines"] = [p["line"] for p in user_breakpoints]
         return merged
 
     async def install_temporary_breakpoint(
@@ -558,6 +634,12 @@ class DAPSession:
         line: int,
         condition: Optional[str] = None,
         resume_line: Optional[int] = None,
+    ) -> dict[str, Any]:
+        async with self._breakpoint_lock:
+            return await self._install_temporary_breakpoint(source_path, line, condition, resume_line)
+
+    async def _install_temporary_breakpoint(
+        self, source_path: str, line: int, condition: Optional[str], resume_line: Optional[int],
     ) -> dict[str, Any]:
         if self._active_run_to_line is not None:
             target = self._active_run_to_line
@@ -572,40 +654,27 @@ class DAPSession:
             breakpoint["condition"] = str(condition)
         user_args = self._user_breakpoint_args.get(key) or {}
         user_breakpoints = user_args.get("breakpoints") or []
-        borrowed = any(
-            isinstance(item, dict)
-            and item.get("line") == int(line)
-            and (item.get("condition") or None) == (condition or None)
-            for item in user_breakpoints
-        )
-        if not borrowed:
-            self._temporary_breakpoints[key] = [breakpoint]
+        borrowed = breakpoint in user_breakpoints
+        self._temporary_breakpoints[key] = [breakpoint]
         self._active_run_to_line = {
             "source_path": source_path,
             "normalized_path": normalized_path,
             "line": int(line),
             "condition": condition,
+            "resume_line": resume_line,
             "borrowed_user_breakpoint": borrowed,
         }
         if borrowed:
             return copy.deepcopy(self._active_run_to_line)
         try:
             arguments = self._merged_breakpoint_arguments(key)
-            if isinstance(resume_line, int):
-                breakpoints = list(arguments.get("breakpoints") or [])
-                arguments["breakpoints"] = [
-                    item
-                    for index, item in enumerate(breakpoints)
-                    if index >= len(user_breakpoints)
-                    or not isinstance(item, dict)
-                    or item.get("line") != resume_line
-                ]
             source = arguments.get("source")
             if not isinstance(source, dict):
                 source = {}
                 arguments["source"] = source
             source["path"] = source_path
             body = await self.request("setBreakpoints", arguments)
+            self._record_breakpoint_results(key, arguments, body)
             user_count = len(arguments["breakpoints"]) - 1
             returned = body.get("breakpoints") or []
             temp_result = returned[user_count] if len(returned) > user_count else None
@@ -617,12 +686,15 @@ class DAPSession:
             if isinstance(actual_line, int):
                 self._active_run_to_line["line"] = actual_line
             return copy.deepcopy(self._active_run_to_line)
-        except Exception:
-            self._temporary_breakpoints.pop(key, None)
-            self._active_run_to_line = None
+        except (Exception, asyncio.CancelledError):
+            await self._remove_temporary_breakpoint()
             raise
 
     async def remove_temporary_breakpoint(self) -> None:
+        async with self._breakpoint_lock:
+            await self._remove_temporary_breakpoint()
+
+    async def _remove_temporary_breakpoint(self) -> None:
         active = self._active_run_to_line
         self._active_run_to_line = None
         if active is None:
@@ -634,7 +706,9 @@ class DAPSession:
         if not self.connected or self.state.status in {"terminated", "disconnected"}:
             return
         try:
-            await self.request("setBreakpoints", self._merged_breakpoint_arguments(key))
+            arguments = self._merged_breakpoint_arguments(key)
+            body = await self.request("setBreakpoints", arguments)
+            self._record_breakpoint_results(key, arguments, body)
         except Exception:
             log.exception("Could not restore user breakpoints for session_id=%s source=%s", self.session_id, key)
 
@@ -708,7 +782,23 @@ class DAPSession:
         body = message.get("body") or {}
         self.state.last_event = message
         self._touch()
-        if event == "stopped":
+        if event == "output" and body.get("category") in {"stdout", "stderr"}:
+            text = body.get("output")
+            if isinstance(text, str) and text:
+                limit = 256 * 1024
+                self._output.append(text[-limit:])
+                self._output_size += len(self._output[-1])
+                while self._output_size > limit or len(self._output) > 8192:
+                    chunk = self._output.popleft()
+                    excess = self._output_size - limit
+                    if len(self._output) < 8192 and 0 < excess < len(chunk):
+                        self._output.appendleft(chunk[excess:])
+                        self._output_size = limit
+                    else:
+                        self._output_size -= len(chunk)
+        elif event == "breakpoint":
+            self._update_breakpoint_result(body)
+        elif event == "stopped":
             self.state.stop_id += 1
             if self.stop_sequence_provider is not None:
                 self.last_stop_sequence = self.stop_sequence_provider()
@@ -727,11 +817,7 @@ class DAPSession:
                 self.state.all_threads_stopped,
             )
         elif event == "continued":
-            self.state.status = "running"
-            self.state.stopped_thread_id = None
-            self.state.stop_reason = None
-            self._invalidate_frame_cache()
-            self._stopped_event.clear()
+            self.mark_resumed()
             _audit(
                 "event session_id=%s event=continued thread_id=%s all_threads_continued=%s",
                 self.session_id,
@@ -761,6 +847,8 @@ class DAPSession:
                 event,
                 body.get("exitCode"),
             )
+        if self.on_debug_change and event in {"stopped", "terminated", "exited"}:
+            self.on_debug_change()
 
     def _touch(self) -> None:
         self.last_activity_monotonic = time.monotonic()
@@ -851,6 +939,7 @@ class DAPProxy:
         self._session_tasks: dict[int, asyncio.Task[Any]] = {}
         self._next_session_id = 0
         self._next_stop_sequence = 0
+        self.debug_change = asyncio.Event()
 
         # A debugpy adapter only permits one independent "launch" root session;
         # later client connections are expected to be subprocess "attach"
@@ -868,6 +957,10 @@ class DAPProxy:
     def session(self) -> Optional[DAPSession]:
         """Backward-compatible default selection."""
         return self.select_session()
+
+    def notify_debug_change(self) -> None:
+        self.debug_change.set()
+        self.debug_change = asyncio.Event()
 
     def _allocate_stop_sequence(self) -> int:
         self._next_stop_sequence += 1
@@ -895,7 +988,7 @@ class DAPProxy:
             if require_stopped and session.state.status != "stopped":
                 raise DAPError(
                     f"session_id={session_id} is {session.state.status!r}, not stopped. "
-                    "Call attach_debugpy to inspect active sessions."
+                    "Call get_debug_status to inspect active sessions."
                 )
             return session
 
@@ -1238,6 +1331,10 @@ class DAPProxy:
                 proxy_port=self.port,
                 stop_sequence_provider=self._allocate_stop_sequence,
             )
+            client = (initialize_request.get("arguments") or {}).get("clientID")
+            session.headless = client in ("debugger-mcp-headless", "debugger-mcp-god-runner")
+            session.interactive_headless = client == "debugger-mcp-headless"
+            session.on_debug_change = self.notify_debug_change
             self._sessions[session.session_id] = session
             group.session_ids.add(session.session_id)
 
@@ -1297,6 +1394,7 @@ class DAPProxy:
             await session.run()
         finally:
             self._sessions.pop(session.session_id, None)
+            self.notify_debug_change()
             self._session_tasks.pop(session.session_id, None)
             group = self._adapter_groups.get(adapter_root_session_id)
             if group is not None:

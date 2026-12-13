@@ -2,7 +2,7 @@
 
 # Tool Guide
 
-debugger-mcp provides 10 MCP tools plus god_runner automation built on the same debugging infrastructure. This guide first explains the tools and runtime model, then covers inspection, execution control, and automation.
+debugger-mcp v0.10.0 provides 18 MCP tools. Whether you start a session in the IDE or the Agent starts one headlessly, the same tools inspect variables, run Python, and control execution. To repeat a verified operation across many samples, use god_runner.
 
 ## Contents
 
@@ -16,7 +16,15 @@ debugger-mcp provides 10 MCP tools plus god_runner automation built on the same 
 
 | Category | Tool | Purpose |
 |---|---|---|
-| Connection and location | `attach_debugpy` | Show connection state, workspace routing, and the selected debug session |
+| Status | `get_debug_status(full=False)` | Check whether the program is running or where and why it paused |
+| Headless | `start_debugging(launch_name, breakpoints=[], max_runtime_seconds=3600)` | Start a named `launch.json` configuration with optional initial breakpoints |
+| Headless | `stop_debugging()` | End an Agent-started headless run without affecting IDE sessions |
+| Current session | `add_breakpoints(breakpoints)` | Add source breakpoints or logpoints |
+| Current session | `remove_breakpoints(breakpoints)` | Remove by file and line |
+| Current session | `get_breakpoints()` | Show breakpoint locations and verification status |
+| Execution control | `continue_execution()` | Resume from a pause without waiting for the next stop |
+| Execution control | `wait_for_stop(timeout_seconds=30)` | Wait for a pause or exit; return `running` if the program is still running at timeout |
+| Output | `get_debug_output(lines=50)` | Read recent output, available for five minutes after a headless run ends |
 | Connection and location | `get_threads` | List threads in the selected debug process |
 | Connection and location | `get_stack` | Return the active call stack and exact locations for cross-frame access |
 | Runtime inspection | `get_locals` | Show every local variable in the paused frame |
@@ -28,6 +36,26 @@ debugger-mcp provides 10 MCP tools plus god_runner automation built on the same 
 | Execution control | `run_to_line` | Run to a source line using a temporary breakpoint |
 
 `frame_eval(expression, file, line, function)` is a cross-frame helper built into `evaluate` and god_runner actions, not a separate MCP tool.
+
+### Headless launch and interactive debugging
+
+If the program is already paused in the IDE, inspect it directly with `get_stack()`, `get_locals()`, or `evaluate()`. Get the user's permission before changing IDE breakpoints or moving execution.
+
+If the workspace has no active session, the Agent can start a headless run whenever the investigation calls for it. With `examples/` as the workspace, this call sets a breakpoint where `helper` processes the first element:
+
+```python
+start_debugging(
+    launch_name="Python: Demo through Debugger MCP",
+    breakpoints=[{"file": "demo.py", "line": 2, "condition": "value == 1"}],
+    max_runtime_seconds=120,
+)
+```
+
+If the program is still running, call `wait_for_stop()`. This waits without resuming execution. At the breakpoint, inspect the input with `evaluate("value")`. To see what `helper` returns, call `add_breakpoints(breakpoints=[{"file": "demo.py", "line": 4}])`, then `continue_execution()`. Once the program pauses at line 4, `evaluate("doubled")` gives you the return value.
+
+Both initial and added breakpoints accept `condition`, `hitCondition`, and `logMessage`. To remove one, specify just the file and line: `remove_breakpoints(breakpoints=[{"file": "demo.py", "line": 4}])`.
+
+If the wait times out, check progress with `get_debug_output()`. In IDE sessions, only output forwarded over DAP is visible, not text written solely to the terminal. When the investigation ends, even on error, use `stop_debugging()` if the headless session you started is still active.
 
 ## Core Runtime Model
 
@@ -45,14 +73,14 @@ Frontend workspace resolution priority:
 
 When Roots is supported, Cursor supplies the current project root through MCP. Even if Cursor starts the stdio process from `/root`, `client_workspace` is updated to the actual project path.
 
-`attach_debugpy()` additionally returns:
+`get_debug_status(full=true)` provides routing diagnostics:
 
 ```text
 client_workspace_source   # env / explicit / mcp_roots / cwd / mcp_roots_ambiguous
 mcp_root_count
 ```
 
-`attach_debugpy(full=true)` also returns `mcp_roots` and `mcp_roots_error` for protocol diagnostics.
+Check `mcp_roots` and `mcp_roots_error` for protocol diagnostics.
 
 Multiple Roots only mean that all listed directories are in scope; they do not identify the active project. debugger-mcp never guesses the first root. Ambiguous automatic routing reports an error; use a single-root workspace or set `DEBUGGER_MCP_WORKSPACE` explicitly.
 
@@ -89,7 +117,7 @@ Stepping in A does not change Agent B's default target, and stepping in B cannot
 
 `cwd`, `program`, `args`, and top-frame source paths may involve subdirectories, symlinks, container mounts, multi-root workspaces, or shared run directories. debugger-mcp never uses them to guess session ownership.
 
-DAP `cwd` appears only as `launch_cwd` in `attach_debugpy` and error diagnostics. It helps identify bad configuration but never selects a session. An explicit “no matching session” error is safer than silently connecting project A's Agent to project B.
+DAP `cwd` appears only as `launch_cwd` in `get_debug_status(full=true)` and error diagnostics. It helps identify bad configuration but never selects a session. An explicit “no matching session” error is safer than silently connecting project A's Agent to project B.
 
 The proxy removes `DEBUGGER_MCP_WORKSPACE` before forwarding `launch/attach` to debugpy, so it never enters the training process. Other `env` entries remain unchanged. torchrun/debugpy child sessions inherit the root's explicit marker internally.
 
@@ -105,7 +133,7 @@ When MCP Roots is unavailable and the MCP cwd is not the project root, set the w
 
 Normal tool calls neither return every debug session nor require the Agent to choose one. Without `session_id`, the daemon selects the latest stopped session in the current frontend workspace.
 
-By default, `attach_debugpy()` returns compact counts and the automatically selected session. `attach_debugpy(full=true)` returns complete session metadata; recipe generation can follow `selected_session.root_session_id` to the root and read its `launch_name` without guessing.
+`get_debug_status()` works before launch (`idle`), during execution (`running`) and at a pause (`stopped`). Active runs show `mode` (`ide` or `headless`), `launch_name`, `elapsed_seconds` and `processes`; a pause includes location and reason. With `get_debug_status(full=true)`, follow `selected_session.root_session_id` to the root to confirm its `launch_name` for recipes.
 
 When no session matches, normal tools return counts and configuration guidance rather than dumping every active session. `cwd` remains diagnostic only.
 
@@ -178,7 +206,7 @@ Default semantics:
 
 Only an explicit `get_stack(levels=N)` may return a bounded stack slice, with the remaining frame count reported.
 
-`get_threads(full=true)`, `get_stack(full=true)`, `step_*(full=true)`, `get_locals(full=true)`, and `attach_debugpy(full=true)` are diagnostic modes. `evaluate` has no full mode and always returns the complete expression result.
+`get_threads(full=true)`, `get_stack(full=true)`, `step_*(full=true)`, `get_locals(full=true)`, and `get_debug_status(full=true)` are diagnostic modes. `evaluate` has no full mode and always returns the complete expression result.
 
 An MCP tool result sends one `content.text` and does not duplicate it into `structuredContent`.
 
@@ -465,18 +493,14 @@ save user breakpoints
 → remove the temporary breakpoint and restore user breakpoints
 ```
 
-The Agent may use a same-file target after explaining reachability. A cross-file target requires explicit user permission and:
-
-```text
-cross_file_authorized=true
-```
+Use `reason` to explain why the target is reachable. The Agent can run directly to a line in another file in its own headless session. In the user's IDE, cross-file targets require explicit user permission and `cross_file_authorized=true`.
 
 ## god_runner Automation
 
 ### Workflow
 
 1. Keep the project's existing `.vscode/launch.json`. god_runner selects a configuration by `name`; `${workspaceFolder}` and `${env:NAME}` are expanded. The configured `console` is preserved. When debugpy requests `runInTerminal`, the program connects to the terminal that started the recipe, so stdout/stderr, progress bars, and torchrun worker output remain visible.
-2. The user explicitly asks the Agent to generate a recipe, for example: “Turn the visualization we just validated into a god_runner recipe and save it as `god_run.py`.” The Agent obtains the actual root `launch_name` with `attach_debugpy(full=true)`, reads only the matching launch configuration, and converts validated `evaluate()`, plotting, or dump code into breakpoint actions.
+2. The user explicitly asks the Agent to generate a recipe, for example: “Turn the visualization we just validated into a god_runner recipe and save it as `god_run.py`.” The Agent obtains the actual root `launch_name` with `get_debug_status(full=true)`, reads only the matching launch configuration, and converts validated `evaluate()`, plotting, or dump code into breakpoint actions.
 3. The Agent reports the recipe path, launch name, breakpoint, output path, and run command, then stops without launching it.
 4. After review, the user runs the Python file. god_runner performs breakpoint actions and continues automatically without MCP, F5, or manual continue.
 

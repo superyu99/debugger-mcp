@@ -159,8 +159,8 @@ async def main():
     vscode_b = await launch(daemon, workspace_b, workspace_b / "main.py")
 
     status_a, status_b = await asyncio.gather(
-        client_a.call("attach_debugpy"),
-        client_b.call("attach_debugpy"),
+        client_a.call("get_debug_status", {"full": True}),
+        client_b.call("get_debug_status", {"full": True}),
     )
     assert status_a["session_count"] == status_b["session_count"] == 2
     assert status_a["workspace_session_count"] == status_b["workspace_session_count"] == 1
@@ -177,7 +177,7 @@ async def main():
     # no longer exposes session_id, so each frontend stays on its own latest
     # stopped top frame automatically.
 
-    unknown_status = await client_unknown.call("attach_debugpy")
+    unknown_status = await client_unknown.call("get_debug_status", {"full": True})
     assert unknown_status["workspace_session_count"] == 0
     assert unknown_status["selected_session_id"] is None
     try:
@@ -190,7 +190,7 @@ async def main():
     print("multi-workspace routing integration passed")
 
     for client, vscode in ((client_a, vscode_a), (client_b, vscode_b)):
-        status = await client.call("attach_debugpy")
+        status = await client.call("get_debug_status", {"full": True})
         if status.get("selected_stopped_thread_id"):
             await vscode.request("continue", {"threadId": status["selected_stopped_thread_id"]})
         await vscode.close()

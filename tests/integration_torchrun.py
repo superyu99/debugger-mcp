@@ -81,7 +81,7 @@ async def main():
     child = await asyncio.wait_for(vscode.child_ready.get(), 35)
     await child.event("stopped", timeout=35)
 
-    status = await client.call("attach_debugpy", {"full": True})
+    status = await client.call("get_debug_status", {"full": True})
     stopped_workers = [
         item for item in status["sessions"]
         if item["session_kind"] == "subprocess" and item["debug_state"] == "stopped"

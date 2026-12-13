@@ -115,7 +115,7 @@ async def launch_once(daemon: SharedDebuggerDaemon, client: DaemonClient) -> int
     await vscode.request("configurationDone")
     await launch_task
     await vscode.event("stopped")
-    status = await client.call("attach_debugpy")
+    status = await client.call("get_debug_status", {"full": True})
     session_id = status["selected_session_id"]
     await vscode.request("disconnect", {"terminateDebuggee": True})
     await vscode.close()

@@ -16,12 +16,34 @@ log = logging.getLogger(__name__)
 JsonObject = dict[str, Any]
 
 
+_BREAKPOINT_LOCATION = {
+    "file": {"type": "string", "minLength": 1},
+    "line": {"type": "integer", "minimum": 1},
+}
+_BREAKPOINT = {
+    "type": "object",
+    "properties": {
+        **_BREAKPOINT_LOCATION,
+        "condition": {"type": "string"},
+        "hitCondition": {"type": "string"},
+        "logMessage": {"type": "string"},
+    },
+    "required": ["file", "line"],
+    "additionalProperties": False,
+}
+_NO_ARGUMENTS = {"type": "object", "properties": {}, "additionalProperties": False}
+
+
 TOOLS: list[JsonObject] = [
     {
-        "name": "attach_debugpy",
+        "name": "get_debug_status",
+        "annotations": {"readOnlyHint": True},
         "description": (
-            "Return compact connection/workspace routing status. Use full=true for detailed session/MCP Roots metadata or "
-            "to identify the active root launch configuration from launch_name and root_session_id."
+            "Read-only workspace status (idle, running or stopped). No attach or prior call is required; "
+            "this is not a prerequisite for other tools. Active sessions include mode (ide or headless), "
+            "launch_name, elapsed_seconds and processes, plus stop location and reason when paused. "
+            "Use full=true for detailed session and MCP Roots diagnostics or to identify the active root "
+            "launch configuration from launch_name and root_session_id."
         ),
         "inputSchema": {
             "type": "object",
@@ -204,10 +226,10 @@ TOOLS: list[JsonObject] = [
         "name": "run_to_line",
         "description": (
             "Set an internal temporary breakpoint, continue the current process session, wait for the actual stop, "
-            "then restore the user's breakpoints. The final stopped line is visible in VS Code. Before calling, "
+            "then restore existing breakpoints. Before calling, "
             "briefly reason that the target is reachable; prefer intermediate targets when control flow is uncertain. "
-            "A target outside the current source file is rejected unless the user explicitly authorized it and "
-            "cross_file_authorized=true is supplied."
+            "For cross-file targets in the user's IDE, obtain explicit permission and pass "
+            "cross_file_authorized=true. Omit this flag in a session you started with start_debugging."
         ),
         "inputSchema": {
             "type": "object",
@@ -225,7 +247,95 @@ TOOLS: list[JsonObject] = [
             "additionalProperties": False
         }
     },
+    {
+        "name": "start_debugging",
+        "description": (
+            "Start a headless debug session using a named .vscode/launch.json configuration, optionally with "
+            "initial breakpoints. This runs project code. Use it autonomously when runtime evidence would help, "
+            "including during unattended tasks. "
+            "Refused if any debug session is active in this workspace. "
+            "max_runtime_seconds limits the session lifetime (default 3600 seconds)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "launch_name": {"type": "string", "minLength": 1},
+                "breakpoints": {"type": "array", "items": _BREAKPOINT, "default": []},
+                "max_runtime_seconds": {"type": "number", "minimum": 1, "default": 3600},
+            },
+            "required": ["launch_name"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "stop_debugging",
+        "description": "Terminate only the current workspace's headless session. Cannot stop IDE sessions.",
+        "inputSchema": _NO_ARGUMENTS,
+    },
+    {
+        "name": "add_breakpoints",
+        "description": "Add breakpoints or logpoints to the current session only, preserving other breakpoints.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"breakpoints": {"type": "array", "items": _BREAKPOINT, "minItems": 1}},
+            "required": ["breakpoints"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "remove_breakpoints",
+        "description": "Remove breakpoints by file and line from the current session only.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "breakpoints": {
+                    "type": "array",
+                    "items": {**_BREAKPOINT, "properties": _BREAKPOINT_LOCATION},
+                    "minItems": 1,
+                },
+            },
+            "required": ["breakpoints"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "get_breakpoints",
+        "description": "List breakpoints in the current debug session.",
+        "inputSchema": _NO_ARGUMENTS,
+    },
+    {
+        "name": "continue_execution",
+        "description": "Resume the paused session without waiting for the next stop. Use wait_for_stop if needed.",
+        "inputSchema": _NO_ARGUMENTS,
+    },
+    {
+        "name": "wait_for_stop",
+        "description": (
+            "Wait for a debug stop without resuming execution (default 30 seconds, maximum 120). "
+            "A timeout returns running normally, not an error."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {"timeout_seconds": {"type": "number", "minimum": 0, "maximum": 120, "default": 30}},
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "get_debug_output",
+        "description": (
+            "Read the last lines of debug output (default 50, maximum 1000). In IDE mode only captured DAP "
+            "output events are available; this cannot read the IDE terminal."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {"lines": {"type": "integer", "minimum": 1, "maximum": 1000, "default": 50}},
+            "additionalProperties": False,
+        },
+    },
 ]
+
+_TOOL_NAMES = {tool["name"] for tool in TOOLS}
+_SESSION_TOOLS = {tool["name"] for tool in TOOLS if "session_id" in tool["inputSchema"]["properties"]}
 
 
 class MinimalMCPServer:
@@ -288,7 +398,15 @@ class MinimalMCPServer:
                     "instructions": (
                         "Debugger MCP is a powerful runtime evidence source. Actively use it when the answer depends on "
                         "actual execution state, values, shapes, branches, or intermediate results; do not use it when "
-                        "static analysis is already sufficient. Multiple MCP hosts/projects share one daemon, but omitted "
+                        "static analysis fully answers the user's request. get_debug_status is optional and read-only. "
+                        "When uncertain, proactively use an existing pause to verify the answer before drawing conclusions. "
+                        "Report concrete observations and clearly label any unverified hypotheses. "
+                        "Share concise progress updates in chat when useful: what you’re checking, what you found, "
+                        "and which clues guide your next step. Don’t narrate every action or pause for a reply. "
+                        "Reuse relevant sessions. If the workspace is idle, start and control headless debugging "
+                        "autonomously as needed, including during unattended tasks. Stop your run when done. "
+                        "Get permission before changing the user's IDE breakpoints or moving their execution point. "
+                        "Multiple MCP hosts/projects share one daemon, but omitted "
                         "session_id values are scoped to the MCP frontend's current workspace. When the MCP client exposes "
                         "one filesystem Root, debugger-mcp uses it as the frontend workspace automatically (notably Cursor); "
                         "an explicit DEBUGGER_MCP_WORKSPACE override still wins. Each VS Code/Cursor launch env "
@@ -316,15 +434,17 @@ class MinimalMCPServer:
                 params = message.get("params") or {}
                 name = params.get("name")
                 arguments = params.get("arguments") or {}
-                if name not in {tool["name"] for tool in TOOLS}:
+                if name == "attach_debugpy":  # Hidden alias for older clients.
+                    name = "get_debug_status"
+                if name not in _TOOL_NAMES:
                     await self._send_error(request_id, -32602, f"Unknown tool: {name}")
                     return
                 try:
                     await self._ensure_roots_ready()
                     if (
                         self.client.workspace_source == "mcp_roots_ambiguous"
-                        and name != "attach_debugpy"
-                        and arguments.get("session_id") is None
+                        and name != "get_debug_status"
+                        and (name not in _SESSION_TOOLS or arguments.get("session_id") is None)
                     ):
                         roots = ", ".join(self.client.mcp_roots)
                         raise DAPError(
@@ -332,8 +452,8 @@ class MinimalMCPServer:
                             f"{roots}. Open a single-root workspace or set DEBUGGER_MCP_WORKSPACE explicitly for this MCP frontend."
                         )
                     value = await self.client.call(str(name), arguments)
-                    if name == "attach_debugpy" and isinstance(value, dict):
-                        value = self._augment_attach_status(value, bool(arguments.get("full", False)))
+                    if name == "get_debug_status" and arguments.get("full") and isinstance(value, dict):
+                        value = self._augment_status_diagnostics(value)
                     await self._send_tool_result(request_id, value, is_error=False)
                 except (DAPError, TypeError, ValueError) as exc:
                     # Tool/debuggee errors are deliberately returned as raw multiline
@@ -457,42 +577,13 @@ class MinimalMCPServer:
             future.set_result(message.get("result") or {})
         return True
 
-    def _augment_attach_status(self, value: JsonObject, full: bool) -> JsonObject:
+    def _augment_status_diagnostics(self, value: JsonObject) -> JsonObject:
         result = dict(value)
         result["client_workspace_source"] = self.client.workspace_source
         result["mcp_root_count"] = len(self.client.mcp_roots)
-        if full:
-            result["mcp_roots"] = list(self.client.mcp_roots)
-            result["mcp_roots_error"] = self.client.mcp_roots_error
-            return result
-
-        source = self.client.workspace_source
-        if source == "mcp_roots_ambiguous":
-            workspace_text = f"<ambiguous MCP roots: {len(self.client.mcp_roots)}>"
-        else:
-            workspace_text = str(result.get("client_workspace") or "<unknown>")
-        workspace_sessions = int(result.get("workspace_session_count") or 0)
-        total_sessions = int(result.get("session_count") or 0)
-        stopped = int(result.get("workspace_stopped_count") or 0)
-        selected_id = result.get("selected_session_id")
-        selected_name = str(result.get("selected_process_name") or "")
-        selected_state = str(result.get("selected_debug_state") or "")
-        if selected_id is None:
-            selected = "none"
-        else:
-            selected = f"{selected_id}"
-            if selected_name:
-                selected += f" {selected_name}"
-            if selected_state:
-                selected += f" ({selected_state})"
-        text = (
-            f"workspace={workspace_text} [{source}]\n"
-            f"sessions={workspace_sessions}/{total_sessions}, stopped={stopped}, selected={selected}"
-        )
-        unscoped = int(result.get("unscoped_session_count") or 0)
-        if unscoped:
-            text += f"\nunscoped_sessions={unscoped}"
-        return {"__mcp_text__": text}
+        result["mcp_roots"] = list(self.client.mcp_roots)
+        result["mcp_roots_error"] = self.client.mcp_roots_error
+        return result
 
     async def _send_tool_result(self, request_id: Any, value: Any, is_error: bool) -> None:
         if is_error:

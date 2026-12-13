@@ -269,7 +269,11 @@ class DaemonClient:
         request_params[CLIENT_WORKSPACE_PARAM] = self.workspace_root
         request_params[CLIENT_ID_PARAM] = self.client_id
         request = {"id": self._request_id, "method": method, "params": request_params}
-        reader, writer = await asyncio.wait_for(asyncio.open_connection(self.host, self.port), timeout=timeout)
+        # A single JSON line can contain the entire debug output buffer (256K
+        # characters plus escaping), well beyond asyncio's default 64 KiB.
+        reader, writer = await asyncio.wait_for(
+            asyncio.open_connection(self.host, self.port, limit=4 * 1024 * 1024), timeout=timeout
+        )
         try:
             writer.write((json.dumps(request, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8"))
             await writer.drain()

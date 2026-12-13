@@ -1,11 +1,10 @@
-from debugger_mcp import __version__
+from debugger_mcp import config
 from debugger_mcp.mcp_server import TOOLS
 
 
-def test_v093_tool_surface():
-    assert __version__ == "0.9.3"
+def test_public_tool_surface():
     assert [tool["name"] for tool in TOOLS] == [
-        "attach_debugpy",
+        "get_debug_status",
         "get_threads",
         "get_stack",
         "get_locals",
@@ -15,6 +14,14 @@ def test_v093_tool_surface():
         "step_into",
         "step_out",
         "run_to_line",
+        "start_debugging",
+        "stop_debugging",
+        "add_breakpoints",
+        "remove_breakpoints",
+        "get_breakpoints",
+        "continue_execution",
+        "wait_for_stop",
+        "get_debug_output",
     ]
 
 
@@ -69,13 +76,47 @@ def test_evaluate_public_schema_is_expression_plus_timeout():
     assert "default" not in schema["properties"]["timeout_seconds"]
 
 
-def test_attach_debugpy_has_compact_or_full_switch():
-    schema = {tool["name"]: tool["inputSchema"] for tool in TOOLS}["attach_debugpy"]
+def test_debug_status_is_read_only_and_compact_by_default():
+    tool = next(tool for tool in TOOLS if tool["name"] == "get_debug_status")
+    assert tool["annotations"]["readOnlyHint"] is True
+    schema = tool["inputSchema"]
     assert schema["properties"]["full"] == {"type": "boolean", "default": False}
     assert set(schema["properties"]) == {"full"}
-    description = {tool["name"]: tool for tool in TOOLS}["attach_debugpy"]["description"]
-    assert "active root launch configuration" in description
-    assert "launch_name and root_session_id" in description
+    for term in ("idle", "running", "stopped", "ide", "headless", "launch_name", "elapsed_seconds", "processes"):
+        assert term in tool["description"]
+
+
+def test_launch_and_breakpoint_schemas():
+    schemas = {tool["name"]: tool["inputSchema"] for tool in TOOLS}
+    start = schemas["start_debugging"]
+    assert start["required"] == ["launch_name"]
+    assert start["properties"]["max_runtime_seconds"]["default"] == 3600
+    initial = start["properties"]["breakpoints"]
+    assert initial["default"] == []
+    for name in ("add_breakpoints", "remove_breakpoints"):
+        schema = schemas[name]
+        assert schema["required"] == ["breakpoints"]
+        assert set(schema["properties"]) == {"breakpoints"}
+        item = schema["properties"]["breakpoints"]["items"]
+        assert item["required"] == ["file", "line"]
+        assert item["additionalProperties"] is False
+        if name == "add_breakpoints":
+            assert item == initial["items"]
+            assert set(item["properties"]) == {"file", "line", "condition", "hitCondition", "logMessage"}
+        else:
+            assert set(item["properties"]) == {"file", "line"}
+
+
+def test_control_and_output_limits():
+    schemas = {tool["name"]: tool["inputSchema"] for tool in TOOLS}
+    assert all(schema["additionalProperties"] is False for schema in schemas.values())
+    for name in ("stop_debugging", "get_breakpoints", "continue_execution"):
+        assert schemas[name]["properties"] == {}
+    wait = schemas["wait_for_stop"]["properties"]["timeout_seconds"]
+    assert (wait["default"], wait["maximum"]) == (30, 120)
+    assert config.RPC_REQUEST_TIMEOUT_SECONDS > wait["maximum"]
+    lines = schemas["get_debug_output"]["properties"]["lines"]
+    assert (lines["default"], lines["maximum"]) == (50, 1000)
 
 
 def test_evaluate_description_uses_frame_eval_for_active_stack_access():

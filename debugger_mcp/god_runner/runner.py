@@ -39,6 +39,10 @@ class TerminalProcess:
 
 
 class GodRunner:
+    _client_id = "debugger-mcp-god-runner"
+    _log = staticmethod(print)
+    _terminal_stdio: dict[str, int] = {}
+    _output_sink = None
     HEARTBEAT_SECONDS = 15.0
     TERMINATE_GRACE_SECONDS = 5.0
     KILL_GRACE_SECONDS = 2.0
@@ -49,7 +53,7 @@ class GodRunner:
         workspace: Path,
         launch: Union[str, dict[str, Any]],
         breakpoints: Iterable[dict[str, Any]],
-        artifacts_dir: Path,
+        artifacts_dir: Optional[Path],
         continue_on_error: bool,
     ) -> None:
         self.workspace = workspace.resolve()
@@ -57,7 +61,7 @@ class GodRunner:
         self.launch.pop("debugServer", None)
         self.launch.setdefault("cwd", str(self.workspace))
         self.breakpoint_groups = normalize_breakpoints(breakpoints, self.workspace)
-        self.manifest = Manifest(artifacts_dir / "god_runner_manifest.jsonl")
+        self.manifest = Manifest(artifacts_dir / "god_runner_manifest.jsonl") if artifacts_dir else None
         self.continue_on_error = continue_on_error
         self._children: set[asyncio.Task[None]] = set()
         self._session_index = 0
@@ -73,6 +77,13 @@ class GodRunner:
         dap_host = str(ping.get("dap_host") or config.DAP_PROXY_HOST)
         dap_port = int(ping.get("dap_port") or config.DAP_PROXY_PORT)
         print(f"[god] debugger ready at {dap_host}:{dap_port}", flush=True)
+        await self._run_sessions(dap_host, dap_port)
+        print(
+            "[god] recipe finished; shared debugger daemon remains available for MCP",
+            flush=True,
+        )
+
+    async def _run_sessions(self, dap_host: str, dap_port: int) -> None:
         try:
             await self._run_session(dap_host, dap_port, dict(self.launch), root=True)
             while self._children:
@@ -86,20 +97,17 @@ class GodRunner:
             if self._children:
                 await asyncio.gather(*list(self._children), return_exceptions=True)
             await self._terminate_terminal_processes()
-        print(
-            "[god] recipe finished; shared debugger daemon remains available for MCP",
-            flush=True,
-        )
 
     async def _run_session(self, host: str, port: int, launch: dict[str, Any], *, root: bool) -> None:
         self._session_index += 1
         session_index = self._session_index
         reader, writer = await asyncio.open_connection(host, port)
-        client = DAPClient(reader, writer)
+        client = DAPClient(reader, writer, output_sink=self._output_sink)
+        start_task = None
         action_by_id: dict[int, Action] = {}
         try:
             await client.request("initialize", {
-                "clientID": "debugger-mcp-god-runner",
+                "clientID": self._client_id,
                 "clientName": "debugger-mcp god_runner",
                 "adapterID": "python",
                 "pathFormat": "path",
@@ -113,13 +121,15 @@ class GodRunner:
             request_kind = str(launch.get("request") or ("launch" if root else "attach"))
             launch["request"] = request_kind
             start_task = asyncio.create_task(client.request(request_kind, launch, timeout=120.0))
-            await self._wait_for_initialized(client, host, port, session_index)
+            # Wake the event consumer even if launch fails before initialized.
+            start_task.add_done_callback(lambda _: client.messages.put_nowait({"type": "start_done"}))
+            await self._wait_for_initialized(client, host, port, session_index, start_task)
             action_by_id = await self._install_breakpoints(client, session_index)
             await client.request("configurationDone")
             initial_messages = await self._wait_for_start(
                 client, start_task, host, port, session_index
             )
-            print(f"[god] session {session_index} started ({request_kind})", flush=True)
+            self._session_started(session_index, request_kind, root)
             await self._event_loop(
                 client, host, port, session_index, action_by_id, initial_messages
             )
@@ -130,7 +140,13 @@ class GodRunner:
                 pass
             raise
         finally:
+            if start_task is not None:
+                start_task.cancel()
+                await asyncio.gather(start_task, return_exceptions=True)
             await client.close()
+
+    def _session_started(self, session_index: int, request_kind: str, root: bool) -> None:
+        print(f"[god] session {session_index} started ({request_kind})", flush=True)
 
     async def _wait_for_initialized(
         self,
@@ -138,9 +154,14 @@ class GodRunner:
         host: str,
         port: int,
         session_index: int,
+        start_task: asyncio.Task[dict[str, Any]],
     ) -> None:
         while True:
             message = await self._next_message(client, timeout=60.0)
+            if message.get("type") == "start_done":
+                await start_task
+            if message.get("type") == "closed":
+                raise DAPError("DAP connection closed before initialized")
             if message.get("type") == "event" and message.get("event") == "initialized":
                 return
             await self._handle_prestart_message(
@@ -183,34 +204,13 @@ class GodRunner:
     ) -> list[dict[str, Any]]:
         deferred: list[dict[str, Any]] = []
         while not start_task.done():
-            message_task = asyncio.create_task(client.next_message())
-            error_task = asyncio.create_task(self._background_errors.get())
-            done, pending = await asyncio.wait(
-                {start_task, message_task, error_task},
-                timeout=self.HEARTBEAT_SECONDS,
-                return_when=asyncio.FIRST_COMPLETED,
-            )
-            if not done:
-                message_task.cancel()
-                error_task.cancel()
-                await asyncio.gather(message_task, error_task, return_exceptions=True)
+            try:
+                message = await self._next_message(client, timeout=self.HEARTBEAT_SECONDS)
+            except asyncio.TimeoutError:
                 self._print_heartbeat(session_index, phase="starting")
                 continue
-            if error_task in done:
-                error = error_task.result()
-                message_task.cancel()
-                await asyncio.gather(message_task, return_exceptions=True)
-                raise error
-            error_task.cancel()
-            await asyncio.gather(error_task, return_exceptions=True)
-            if start_task in done:
-                if message_task.done() and not message_task.cancelled():
-                    deferred.append(message_task.result())
-                else:
-                    message_task.cancel()
-                    await asyncio.gather(message_task, return_exceptions=True)
+            if message.get("type") == "start_done":
                 break
-            message = message_task.result()
             handled = await self._handle_prestart_message(
                 client, message, host, port, session_index
             )
@@ -255,7 +255,7 @@ class GodRunner:
             elif event == "process":
                 self._processes[session_index] = dict(message.get("body") or {})
                 process = self._processes[session_index]
-                print(
+                self._log(
                     f"[god] session {session_index} process: "
                     f"pid={process.get('systemProcessId')} name={process.get('name')}",
                     flush=True,
@@ -265,8 +265,11 @@ class GodRunner:
                 if output:
                     print(output, end="", file=sys.stderr, flush=True)
             elif event in {"terminated", "exited"}:
-                print(f"[god] session {session_index} {event}", flush=True)
+                self._session_ended(session_index, message)
                 return
+
+    def _session_ended(self, session_index: int, message: dict[str, Any]) -> None:
+        print(f"[god] session {session_index} {message['event']}", flush=True)
 
     async def _handle_prestart_message(
         self,
@@ -284,7 +287,7 @@ class GodRunner:
         if message.get("type") == "event" and message.get("event") == "process":
             self._processes[session_index] = dict(message.get("body") or {})
             process = self._processes[session_index]
-            print(
+            self._log(
                 f"[god] session {session_index} process: "
                 f"pid={process.get('systemProcessId')} name={process.get('name')}",
                 flush=True,
@@ -315,7 +318,7 @@ class GodRunner:
             )
             configuration.pop("debugServer", None)
             subprocess_id = configuration.get("subProcessId")
-            print(
+            self._log(
                 f"[god] session {session_index} startDebugging received: "
                 f"subProcessId={subprocess_id}",
                 flush=True,
@@ -354,6 +357,7 @@ class GodRunner:
                 cwd=arguments.get("cwd") or None,
                 env=env,
                 start_new_session=os.name == "posix",
+                **self._terminal_stdio,
             )
         except Exception as exc:
             await client.respond(message, False, str(exc))
@@ -370,7 +374,7 @@ class GodRunner:
         )
         self._terminal_watchers.add(watcher)
         watcher.add_done_callback(self._terminal_watchers.discard)
-        print(
+        self._log(
             f"[god] session {session_index} terminal process started: "
             f"pid={process.pid} command={shlex.join(command)}",
             flush=True,
@@ -386,7 +390,7 @@ class GodRunner:
         terminal: TerminalProcess,
     ) -> None:
         returncode = await terminal.process.wait()
-        print(
+        self._log(
             f"[god] session {terminal.session_index} terminal process exited: "
             f"pid={terminal.process.pid} returncode={returncode}",
             flush=True,
@@ -422,23 +426,19 @@ class GodRunner:
     ) -> dict[str, Any]:
         message_task = asyncio.create_task(client.next_message())
         error_task = asyncio.create_task(self._background_errors.get())
-        done, pending = await asyncio.wait(
-            {message_task, error_task},
-            timeout=timeout,
-            return_when=asyncio.FIRST_COMPLETED,
-        )
+        try:
+            done, _ = await asyncio.wait(
+                {message_task, error_task}, timeout=timeout,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+        finally:
+            message_task.cancel()
+            error_task.cancel()
+            await asyncio.gather(message_task, error_task, return_exceptions=True)
         if not done:
-            for task in pending:
-                task.cancel()
-            await asyncio.gather(*pending, return_exceptions=True)
             raise asyncio.TimeoutError
         if error_task in done:
-            error = error_task.result()
-            message_task.cancel()
-            await asyncio.gather(message_task, return_exceptions=True)
-            raise error
-        error_task.cancel()
-        await asyncio.gather(error_task, return_exceptions=True)
+            raise error_task.result()
         return message_task.result()
 
     def _print_heartbeat(self, session_index: int, phase: str) -> None:
@@ -446,7 +446,7 @@ class GodRunner:
         terminal_alive = sum(
             self._terminal_alive(terminal) for terminal in self._terminal_processes
         )
-        print(
+        self._log(
             f"[god] waiting: session={session_index} phase={phase} "
             f"pid={process.get('systemProcessId')} "
             f"child_sessions={sum(not task.done() for task in self._children)} "
@@ -458,7 +458,7 @@ class GodRunner:
         terminals = list(self._terminal_processes)
         running = [terminal for terminal in terminals if self._terminal_alive(terminal)]
         if running:
-            print(
+            self._log(
                 f"[god] stopping {len(running)} recipe terminal process group(s)",
                 flush=True,
             )
@@ -621,6 +621,7 @@ class GodRunner:
         frames: list[dict[str, Any]],
         action: Action,
     ) -> None:
+        assert self.manifest is not None
         hit_key = (session_index, action.name)
         hit = self._hits[hit_key] = self._hits.get(hit_key, 0) + 1
         token = None
