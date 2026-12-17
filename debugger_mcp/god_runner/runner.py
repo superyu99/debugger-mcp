@@ -16,7 +16,7 @@ from ..dap import DAPError
 from ..frame_eval import FrameSelector
 from ..rpc import DaemonClient
 from .dap_client import DAPClient
-from .launch import load_launch_config
+from .launch import interpreter_info, load_launch_config, prepare_launch
 from .manifest import Manifest
 from .recipe import (
     Action,
@@ -57,7 +57,10 @@ class GodRunner:
         continue_on_error: bool,
     ) -> None:
         self.workspace = workspace.resolve()
-        self.launch = load_launch_config(self.workspace, launch) if isinstance(launch, str) else dict(launch)
+        self._named_launch = isinstance(launch, str)
+        self.python_info: dict[str, Any] = {}
+        self.launch = (load_launch_config(self.workspace, launch, python_info=self.python_info)
+                       if isinstance(launch, str) else dict(launch))
         self.launch.pop("debugServer", None)
         self.launch.setdefault("cwd", str(self.workspace))
         self.breakpoint_groups = normalize_breakpoints(breakpoints, self.workspace)
@@ -85,7 +88,17 @@ class GodRunner:
 
     async def _run_sessions(self, dap_host: str, dap_port: int) -> None:
         try:
-            await self._run_session(dap_host, dap_port, dict(self.launch), root=True)
+            launch = dict(self.launch)
+            if self._named_launch:
+                launch = await prepare_launch(self.workspace, launch, self._output_sink, python_info=self.python_info)
+            elif launch.get('request', 'launch') == 'launch':
+                source = 'inline' if launch.get('python') or launch.get('pythonPath') else 'adapter'
+                self.python_info = interpreter_info(launch, source)
+            if self.python_info and launch.get('request', 'launch') == 'launch':
+                info = self.python_info
+                self._log(f"[god] Python: {info['configured'] or '<default>'} -> "
+                          f"{info['resolved'] or '<unresolved>'} (source: {info['source']})", flush=True)
+            await self._run_session(dap_host, dap_port, launch, root=True)
             while self._children:
                 tasks = list(self._children)
                 await asyncio.gather(*tasks)

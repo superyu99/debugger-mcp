@@ -111,6 +111,8 @@ class InteractiveDebugger:
         session = self.proxy.select_session(workspace_root=ws)
         job = self.jobs.get(ws)
         result = await self.tools.attach_debugpy(full=True) if full else {}
+        if job and job.run.python_info and (not session or session.state.status == 'terminated' or session.interactive_headless):
+            result['python'] = dict(job.run.python_info)
         if not session or session.state.status == 'terminated':
             if job:
                 result.update(status='running', mode='headless', launch_name=job.run.launch_name,
@@ -131,6 +133,20 @@ class InteractiveDebugger:
                       processes=len(group), stopped_processes=sum(s.state.status == 'stopped' for s in group))
         if session.process_id:
             result['pid'] = session.process_id
+            # The selected worker can use a different interpreter from the root launch.
+            if not session.runtime_python:
+                try:
+                    info = await session.request('debugpySystemInfo', timeout_seconds=0.5)
+                    executable = (info.get('process') or {}).get('executable')
+                    if executable:
+                        session.runtime_python['executable'] = executable
+                        version = (info.get('python') or {}).get('version')
+                        if version:
+                            session.runtime_python['version'] = version
+                except (DAPError, OSError):
+                    pass  # Optional debugpy extension; status must still work during teardown.
+            if session.runtime_python:
+                result.setdefault('python', {}).update(session.runtime_python)
         if stopped:
             result['reason'] = session.state.stop_reason
             thread = session.state.stopped_thread_id

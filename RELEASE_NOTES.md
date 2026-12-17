@@ -2,6 +2,14 @@
 
 # Release Notes
 
+## v0.10.1 — Launch environment and Python interpreter fixes
+
+Headless debugging and god_runner now resolve named `launch.json` configurations more like VS Code.
+
+- A supported foreground `preLaunchTask` runs before `envFile` is read. A failed task stops the launch. Only run tasks from trusted workspaces. To pass variables from a shell task, write the required values to `envFile`; `source` alone affects only the task shell.
+- Fixed environment merging for `env`, `envFile`, `PATH` and `PYTHONPATH`. Launch resolution now handles platform overrides, workspace variables and interpreter settings (`python`, `pythonPath`, `python.defaultInterpreterPath`).
+- `get_debug_status()` distinguishes the configured interpreter and predicted path from the executable and version reported by the selected Python process when available.
+
 ## v0.10.0 — Interactive headless debugging
 
 The Agent can now start a headless session from `.vscode/launch.json` as needed, even during unattended tasks. At each breakpoint, it can inspect the stack and variables, run Python, and decide what to check next, just as it would in an IDE session. In its own headless session, the Agent can step, continue, and run to a line in another file without waiting for confirmation.

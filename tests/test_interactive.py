@@ -30,8 +30,13 @@ def test_interactive_rpc(tmp_path):
         try:
             assert await call('get_debug_status') == {'status': 'idle'}
             assert await call('wait_for_stop') == {'status': 'idle'}
-            await call('start_debugging', params)
+            started = await call('start_debugging', params)
+            assert started['python']['configured'] == sys.executable
+            assert started['python']['resolved'] == sys.executable
+            assert started['python']['source'] == 'launch.json'
             status = await call('wait_for_stop', {'timeout_seconds': 8})
+            assert status['python']['executable'] == sys.executable, status
+            assert status['python']['version'].startswith(f'{sys.version_info.major}.{sys.version_info.minor}.')
             assert status['line'] == 3 and status['mode'] == 'headless', status
             assert status['launch_name'] == 'demo'
             assert (await call('evaluate', {'expression': 'x'}))['__mcp_text__'] == '40'

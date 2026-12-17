@@ -1,5 +1,6 @@
 from pathlib import Path
 
+from debugger_mcp import __version__
 from debugger_mcp.mcp_server import TOOLS
 
 
@@ -81,7 +82,7 @@ def test_current_guides_cover_all_public_tools():
         text = path.read_text(encoding="utf-8")
         assert "attach_debugpy" not in text
         if path != SKILL:
-            assert "v0.10.0" in text
+            assert f"v{__version__}" in text
         for name in names:
             assert f"`{name}(" in text or f"`{name}`" in text, (path, name)
 

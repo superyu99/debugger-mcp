@@ -116,6 +116,7 @@ class DAPSession:
     launch_name: Optional[str] = None
     subprocess_id: Optional[int] = None
     process_id: Optional[int] = None
+    runtime_python: dict[str, str] = field(default_factory=dict, init=False)
     process_name: Optional[str] = None
     process_start_method: Optional[str] = None
     workspace_root: Optional[str] = None

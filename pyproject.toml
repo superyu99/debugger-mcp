@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "debugger-mcp"
-version = "0.10.0"
+version = "0.10.1"
 description = "A shared debugger for Agent-driven inspection and headless recipe-driven runtime actions across debugpy sessions."
 requires-python = ">=3.9"
 dependencies = ["debugpy>=1.8,<2"]

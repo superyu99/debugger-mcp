@@ -2,6 +2,14 @@
 
 # Release Notes
 
+## v0.10.1 — 修复启动环境与 Python 解释器解析
+
+无头调试和 god_runner 读取 `launch.json` 命名配置时，以下行为更接近 VS Code：
+
+- 先等待受支持的前台 `preLaunchTask` 成功，再读取 `envFile`。任务失败时中止启动。请只运行可信工作区的任务。若任务通过 `source` 加载环境，请将所需变量写入 `envFile`，否则变量只在任务 Shell 中生效。
+- 修复 `env`、`envFile`、`PATH` 和 `PYTHONPATH` 的合并逻辑，支持平台覆盖、工作区变量及解释器配置（`python`、`pythonPath`、`python.defaultInterpreterPath`）。
+- `get_debug_status()` 区分配置中的解释器、预测路径和当前进程实际报告的解释器路径与版本。进程尚未就绪时，实测信息可能暂缺。
+
 ## v0.10.0 — 无头交互调试
 
 即使无人值守，Agent 也可以按需选用 `.vscode/launch.json` 中的配置启动调试。程序停在断点后，Agent 可以像在 IDE 调试时一样查看调用栈、检查变量、执行 Python，再根据实际结果决定下一步查什么。单步、继续执行和跨文件运行到指定行都可以由 Agent 在自己的无头会话中独立完成。

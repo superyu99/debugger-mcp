@@ -2,7 +2,7 @@
 
 # Tool Guide
 
-debugger-mcp v0.10.0 provides 18 MCP tools. Whether you start a session in the IDE or the Agent starts one headlessly, the same tools inspect variables, run Python, and control execution. To repeat a verified operation across many samples, use god_runner.
+debugger-mcp v0.10.1 provides 18 MCP tools. Whether you start a session in the IDE or the Agent starts one headlessly, the same tools inspect variables, run Python, and control execution. To repeat a verified operation across many samples, use god_runner.
 
 ## Contents
 
